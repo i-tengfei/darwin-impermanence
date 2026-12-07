@@ -179,8 +179,7 @@ def operate(args, root, state, home):
         reg = dict(binding=binding, pending=None, latest=None, backend='apfs-swap', publishAt=gate)
     else:
         reg = read_json(state, REGISTRY)
-        require(reg.get('backend') == 'apfs-swap',
-                '不支持旧版登记。请用旧版完成恢复并解除登记，再用独立空状态目录登记 APFS')
+        require(reg.get('backend') == 'apfs-swap', '登记记录的后端无效')
         require(reg.get('publishAt') == gate, '发布入口与登记不符，请检查 --publish-at')
         require(reg['binding'] == binding or
                 (reg['pending'] and reg['binding'][:2] == binding[:2]),

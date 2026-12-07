@@ -203,23 +203,23 @@ class Reset(unittest.TestCase):
              self.assertRaises(ValueError):
             reset.check_session(True)
 
-    def test_old_enrollments_are_never_reinterpreted(self):
+    def test_invalid_enrollment_backend_leaves_state_intact(self):
         self.action('enroll')
         path = self.state/'enrollment.json'
         reg = json.loads(path.read_text())
-        reg['backend'] = 'directory'
-        for legacy in [reg, {k:v for k,v in reg.items() if k != 'backend'}]:
-            path.write_text(json.dumps(legacy))
+        del reg['backend']
+        for invalid in (reg, dict(reg, backend='tmpfs')):
+            path.write_text(json.dumps(invalid))
             original = path.read_bytes()
             for cmd in reset.COMMANDS:
-                with self.assertRaisesRegex(ValueError, '旧版登记'):
+                with self.assertRaisesRegex(ValueError, '后端无效'):
                     self.action(cmd)
             self.assertEqual(original, path.read_bytes())
             self.assertTrue((self.root/'loose').exists())
 
-    def test_removed_backend(self):
+    def test_tmpfs_has_no_apfs_transactions(self):
         with self.assertRaisesRegex(ValueError, 'apfs-swap'):
-            self.action('enroll', backend='directory')
+            self.action('enroll', backend='tmpfs')
         self.assertFalse(self.state.exists())
 
     def test_lock_across_states(self):

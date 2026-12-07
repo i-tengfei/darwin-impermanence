@@ -9,12 +9,6 @@
 - 默认的 `apfs-swap` 适用于父目录可写、可暂停写入的独立 APFS 工作树。旧树完整存入同卷恢复区。需要隔离启动期间的访问时，配置 `publishAt` 并让应用只用其下的 `live` 路径。入口随重启消失，仅在本次重置完成后开放。
 - `tmpfs` 适用于可完全丢失的缓存。不接受保留清单。支持多个具名根目录和等待指定目录就绪的前台服务。参见[双后端配置与启动隔离](BACKENDS.md)。
 
-### 从旧版升级
-
-`directory` 已移除。旧配置显式指定它时会报错。未指定后端的旧登记和缺少后端标识的记录也不会被当作 APFS 登记。仅使用预览的配置无需修改。
-
-先停用旧启动任务并停止写入，用[最后支持原地重置的版本](https://github.com/i-tengfei/darwin-impermanence/tree/e2913ea0403e3a81c6f67cd213977f6bf3e4771c)检查历史，完成待恢复事务及所需回滚，再解除登记。保留原恢复区与备份。确认父目录可写、工作树能整体替换后，使用新空恢复区预览并重新登记。不要手改登记记录或放宽 `/Users` 权限。
-
 ## 查看结果
 
 需要 Python 3.9+。使用 Nix 清单时需要 nix-instantiate，JSON 清单无此依赖。无需安装 Python 第三方包。在调用方准备一份独立清单，可参考 [示例](examples/policy.nix)。以下命令假设清单位于用户配置目录，从项目根目录运行。
@@ -173,4 +167,4 @@ alejandra --check flake.nix module.nix examples/policy.nix tests/module.nix test
 nix-instantiate --eval --strict -E '(import ./tests/module.nix { pkgs = import <nixpkgs> {}; }).name'
 ```
 
-测试在普通用户的临时目录执行，覆盖提前访问、发布重试、旧登记拒绝、中断恢复、重复启动、规则变更、挂载点和软链接。快照接口在单元测试中使用模拟返回值。签入的 tests/boot.nix 可用匹配的 nix-darwin、nixpkgs 源构建隔离启动项和命令，构建本身不安装任务。
+测试在普通用户的临时目录执行，覆盖提前访问、发布重试、登记完整性检查、中断恢复、重复启动、规则变更、挂载点和软链接。快照接口在单元测试中使用模拟返回值。签入的 tests/boot.nix 可用匹配的 nix-darwin、nixpkgs 源构建隔离启动项和命令，构建本身不安装任务。

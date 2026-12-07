@@ -83,7 +83,8 @@ in
   assert !(modify ["roots" "data" "publishAt"] "/opt/scratch/test");
   assert !(modify ["roots" "data" "publishAt"] "/Users/example/live");
   assert !(modify ["roots" "tmp" "publishAt"] "/opt/no");
-  assert !(builtins.tryEval (modify ["roots" "data" "backend"] "directory")).success;
+  # 后端枚举应在求值阶段拒绝拼写错误。
+  assert !(builtins.tryEval (modify ["roots" "data" "backend"] "apfs-swaap")).success;
   assert lib.hasInfix "apfs-swap" task.command;
   assert (evaluate dual).launchd.daemons.darwin-impermanence-root-tmp.serviceConfig.UserName == "root";
   assert !(modify ["roots" "tmp" "files"] ["bad"]);

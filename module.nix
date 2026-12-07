@@ -1,4 +1,4 @@
-# 保留原来的单目录接口，同时允许按名称配置多个独立根目录与前台服务。
+# 统一管理顶层目录、具名目录与依赖这些目录的前台服务。
 {
   config,
   lib,
@@ -58,7 +58,7 @@
   hasPolicy = r: inline r || r.policyFile != null;
   isTmp = r: r.backend == "tmpfs";
   onBoot = cfg.mode == "onBoot";
-  legacy =
+  hasDefaultRoot =
     hasPolicy cfg
     || cfg.root != null
     || cfg.user != null
@@ -68,7 +68,7 @@
     || cfg.allowHome
     || cfg.snapshots.enable
     || cfg.sizeMiB != null;
-  roots = cfg.roots // lib.optionalAttrs legacy {default = cfg;};
+  roots = cfg.roots // lib.optionalAttrs hasDefaultRoot {default = cfg;};
   values = builtins.attrValues roots;
   published = lib.filterAttrs (_: r: r.publishAt != null) roots;
   needsGate = published != {};
@@ -247,7 +247,7 @@ in {
       roots = mkOption {
         type = types.attrsOf (types.submodule {options = rootOptions;});
         default = {};
-        description = "具名目录。default 保留给原有的单目录配置。";
+        description = "具名目录。default 保留给顶层目录配置。";
       };
       services = mkOption {
         type = types.attrsOf (types.submodule {
