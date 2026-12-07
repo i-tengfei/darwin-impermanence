@@ -120,6 +120,7 @@ def main():
     parser.add_argument('--policy', default=os.environ.get('DI_POLICY'),
                         help='调用方的 Nix 或 JSON 清单，默认读取 DI_POLICY')
     parser.add_argument('--root', default='~', help='只读检查的主目录')
+    parser.add_argument('--backend', choices=('apfs-swap', 'apfs-image'), default='apfs-swap')
     parser.add_argument('--format', choices=['text', 'json', 'html'], default='text')
     parser.add_argument('--expand', action='append', default=[], help='展开相对目录一层，可重复')
     parser.add_argument('--against', help='diff 的原始声明文件')
@@ -134,7 +135,13 @@ def main():
     try:
         rules = load_policy(args.policy)
         old = load_policy(args.against) if args.against else None
-        data = Inventory(args.root, rules, old, args.expand, args.progress).scan()
+        metadata = None
+        if args.backend == 'apfs-image':
+            from image_worker import metadata, validate
+            validate(rules)
+            if old:
+                validate(old)
+        data = Inventory(args.root, rules, old, args.expand, args.progress, metadata).scan()
         print(render(prepare(data), args.command, args.format))
     except BrokenPipeError:
         return 0

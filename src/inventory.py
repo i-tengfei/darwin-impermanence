@@ -98,7 +98,8 @@ def kind_of(st):
 
 
 class Inventory:
-    def __init__(self, root, policy, before=None, expand=(), progress=False):
+    def __init__(self, root, policy, before=None, expand=(), progress=False, metadata=None):
+        self.metadata = metadata
         self.root = os.path.abspath(os.path.expanduser(root))
         self.policy, self.before = policy, before
         self.split = EXPAND | policy.branches | (before.branches if before else set())
@@ -157,6 +158,8 @@ class Inventory:
                 kind = kind_of(st)
                 if st.st_dev != self.device or (kind == 'dir' and getattr(st, 'st_flags', 0) & DATALESS):
                     self.issue(path, '外部挂载' if st.st_dev != self.device else '未下载的云目录', aggregate)
+                    continue
+                if not prefix and self.metadata and self.metadata(ent.name, st):
                     continue
                 row = aggregate
                 if row is None:

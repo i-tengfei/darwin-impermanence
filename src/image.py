@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 
 from apfs import LIB, native, RENAME_SWAP
-from inventory import OPEN, Policy, canonical
+from inventory import OPEN, Policy, canonical, load_policy
 from reset import (REGISTRY, acquire_locks, boot_id, directory, fingerprint, identity,
                    lookup, read_json, require, supervise, write_json)
 
@@ -44,7 +44,9 @@ def trusted(path, mode=None):
 
 
 def stub(path):
-    trusted(path, 0)
+    # XNU consults search permission on the covered vnode for mount-root/..
+    # The offline stub is empty and unlistable, and accepts no user writes.
+    trusted(path, 0o111)
     require(not os.path.ismount(path) and not any(path.iterdir()), '挂载点必须为空且未挂载')
     return identity(path.lstat())
 
@@ -60,7 +62,8 @@ def volume(mp, uid, expected=None):
     buf = ctypes.create_string_buffer(4096)
     native('statfs$INODE64' if hasattr(LIB, 'statfs$INODE64') else 'statfs', os.fsencode(mp), buf)
     flags = int.from_bytes(buf.raw[64:68], 'little')
-    require(flags & 0x18 == 0x18, '需要 nodev 和 nosuid')
+    required = 0x08 | 0x10  # MNT_NOSUID | MNT_NODEV
+    require(flags & required == required, '需要 nodev 和 nosuid')
     if uid is not None:
         s = mp.lstat()
         require(s.st_uid == uid and stat.S_IMODE(s.st_mode) == 0o700, '卷根权限变化')
@@ -173,21 +176,21 @@ def ready(args, user, root, state, lock):
     require(stat.S_ISREG(s.st_mode) and s.st_uid == 0 and not s.st_mode & 0o022, '就绪记录不可信')
     mark = json.loads(path.read_bytes())
     require(mark['boot'] == boot_id() and mark['root'] == str(root) and mark['uid'] == os.getuid()
-            and mark['policy'] == fingerprint(Policy(worker_policy(args.policy)))
+            and mark['policy'] == fingerprint(load_policy(args.policy))
             and mark['size'] == args.size_mib, '本轮尚未就绪或规则不符')
     v = volume(root, user.pw_uid, mark['uuid'])
     require(v['DeviceIdentifier'] == mark['device'] and root.stat().st_dev == mark['dev'],
             '挂载已变化')
     if args.command == 'guard':
         require(args.program and os.path.isabs(args.program[0]), '需要绝对路径命令')
-        with directory(lock, []) as lease:
-            supervise(args.program, lock, lease)
+        # The shared state lease protects swapping. Pin the actual volume too.
+        mounted = os.open(root, OPEN)
+        try:
+            require(os.fstat(mounted).st_dev == mark['dev'], '挂载发生变化')
+            supervise(args.program, mounted, lock)
+        finally:
+            os.close(mounted)
     return {'result': 'ready', 'boot': mark['boot']}
-
-
-def worker_policy(path):
-    from image_worker import validate, load_policy
-    return validate(load_policy(path)).spec
 
 
 def initialize(args, user, root, state):
@@ -199,6 +202,8 @@ def initialize(args, user, root, state):
     stage = vault / 'stage'
     stage.mkdir(0)
     root.mkdir(0)
+    for point in (root, stage):
+        point.chmod(0o111)
     binding = [str(root), user.pw_uid, stub(root), user.pw_name, args.size_mib]
     active = vault / ACTIVE
     command(DISK, 'image', 'create', 'blank', '--format', 'ASIF', '--size',

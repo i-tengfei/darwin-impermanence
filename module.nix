@@ -262,7 +262,7 @@
       shift || exit 2
       case "$action" in
         status|audit|dry-run|diff)
-          exec ${engine}/bin/darwin-impermanence "$action" --root ${lib.escapeShellArg r.root} --policy ${lib.escapeShellArg (toString (policy r))} "$@" ;;
+          exec ${engine}/bin/darwin-impermanence "$action" --backend ${r.backend} --root ${lib.escapeShellArg r.root} --policy ${lib.escapeShellArg (toString (policy r))} "$@" ;;
         *)
           exec ${engine}/bin/darwin-impermanence "$action" ${lib.escapeShellArgs (lib.drop 2 (args r "ready"))} "$@" ;;
       esac

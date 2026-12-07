@@ -109,3 +109,48 @@ class Image(unittest.TestCase):
         args.allow_home = False
         with self.assertRaisesRegex(ValueError, '许可'):
             image.validate_paths(args, user)
+
+    def test_preview_excludes_only_verified_metadata(self):
+        from inventory import Inventory
+        self.assertTrue(image_worker.metadata('.fseventsd', SimpleNamespace(st_mode=0o40700, st_uid=0)))
+        with self.assertRaises(ValueError):
+            image_worker.metadata('.fseventsd', SimpleNamespace(st_mode=0o40700, st_uid=501))
+        data = Inventory(self.root, self.policy, metadata=image_worker.metadata).scan()
+        self.assertFalse(data['issues'])
+        self.assertTrue(any(r['path'] == 'old' and r['action'] == 'drop' for r in data['rows']))
+
+    def test_offline_stub_requires_exact_search_only_permissions(self):
+        with patch('image.trusted') as trusted, patch('image.os.path.ismount', return_value=False):
+            with self.assertRaisesRegex(ValueError, '为空'):
+                image.stub(self.root)
+            trusted.assert_called_once_with(self.root, 0o111)
+            empty = self.base/'empty'
+            empty.mkdir()
+            self.assertEqual(image.stub(empty), reset.identity(empty.lstat()))
+
+    def test_recover_before_clone_keeps_active_image(self):
+        (self.root/image.ACTIVE).write_text('original')
+        before = reset.lookup(self.fd, image.ACTIVE)
+        reg = dict(armed=True, pending=dict(before=before, generation=uuid.uuid4().hex, previous=None))
+        image.undo(self.fd, reg)
+        self.assertFalse(reg['armed'])
+        self.assertEqual(reset.lookup(self.fd, image.ACTIVE), before)
+
+    def test_same_boot_before_first_reset_does_not_mount(self):
+        user = SimpleNamespace(pw_uid=501, pw_name='example')
+        args = SimpleNamespace(command='boot', size_mib=192, policy='/external.json')
+        reg = dict(binding=[str(self.root),501,[],user.pw_name,192], backend='apfs-image',
+                   pending=None, ready=None, active=[1], armed=True, boot='now',
+                   policy=reset.fingerprint(self.policy))
+        with patch('image.read_json', return_value=reg), patch('image.file_id', return_value=[1]), \
+             patch('image.boot_id', return_value='now'), patch('image.worker', return_value=self.policy.spec), \
+             patch('image.attach') as attach, patch('image.swap') as swap:
+            result = image.operate(args, user, self.root, self.base, True, self.fd, self.fd)
+            self.assertEqual(result['result'], 'already-processed')
+            attach.assert_not_called()
+            swap.assert_not_called()
+            reg['policy'] = 'unexpected'
+            with self.assertRaisesRegex(ValueError, '规则'):
+                image.operate(args, user, self.root, self.base, True, self.fd, self.fd)
+            attach.assert_not_called()
+            swap.assert_not_called()

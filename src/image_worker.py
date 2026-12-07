@@ -1,7 +1,6 @@
 """Unprivileged policy evaluation and descriptor-relative pruning of a private clone."""
 import json
 import os
-import stat
 import sys
 from collections import Counter
 from pathlib import Path
@@ -20,6 +19,14 @@ def validate(policy):
     return policy
 
 
+def metadata(name, st):
+    if name not in METADATA:
+        return False
+    require(kind_of(st) == 'dir' and st.st_uid == 0 and not st.st_mode & 0o022,
+            f'卷元数据不受保护 {name!r}')
+    return True
+
+
 def prune(root, policy, apply):
     validate(policy)
     device = os.fstat(root).st_dev
@@ -32,9 +39,7 @@ def prune(root, policy, apply):
             kind = kind_of(st)
             require(st.st_dev == device and not getattr(st, 'st_flags', 0) & DATALESS,
                     f'嵌套卷或云占位项 {path!r}')
-            if not prefix and name in METADATA:
-                require(kind == 'dir' and st.st_uid == 0 and not st.st_mode & 0o022,
-                        f'卷元数据不受保护 {path!r}')
+            if not prefix and metadata(name, st):
                 continue
             require(canonical(path) not in ('library/cloudstorage', 'library/mobile documents'),
                     f'不支持同步根目录 {path!r}')
