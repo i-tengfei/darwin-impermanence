@@ -21,9 +21,9 @@
     };
   rootOptions = {
     backend = mkOption {
-      type = types.enum ["apfs-swap" "tmpfs"];
+      type = types.enum ["apfs-swap" "apfs-image" "tmpfs"];
       default = "apfs-swap";
-      description = "APFS 同卷交换或纯临时内存卷。";
+      description = "APFS 同卷交换、独立稀疏镜像或纯临时内存卷。";
     };
     user = optional account;
     root = optional absolute;
@@ -59,6 +59,7 @@
   inline = r: r.directories != [] || r.files != [];
   hasPolicy = r: inline r || r.policyFile != null;
   isTmp = r: r.backend == "tmpfs";
+  isImage = r: r.backend == "apfs-image";
   onBoot = cfg.mode == "onBoot";
   hasDefaultRoot =
     hasPolicy cfg
@@ -71,13 +72,46 @@
     || cfg.allowHome
     || cfg.snapshots.enable
     || cfg.sizeMiB != null;
-  roots = cfg.roots // lib.optionalAttrs hasDefaultRoot {default = cfg;};
+  # 镜像与各代恢复文件放在 root 管理的内部目录，应用只使用原路径。
+  roots = lib.mapAttrs (name: r:
+    if isImage r
+    then
+      r
+      // {
+        stateDirectory =
+          if r.stateDirectory == null
+          then "/opt/darwin-impermanence-${name}"
+          else r.stateDirectory;
+        sizeMiB =
+          if r.sizeMiB == null
+          then 65536
+          else r.sizeMiB;
+      }
+    else r) (cfg.roots // lib.optionalAttrs hasDefaultRoot {default = cfg;});
   values = builtins.attrValues roots;
   published = lib.filterAttrs (_: r: r.publishAt != null) roots;
   needsGate = published != {};
   valid = r:
     (
-      if isTmp r
+      if isImage r
+      then
+        (inline r != (r.policyFile != null))
+        && !r.snapshots.enable
+        && !r.homeAlias
+        && r.publishAt == null
+        && r.sizeMiB >= 128
+        && lib.hasPrefix "/opt/" r.stateDirectory
+        && (
+          if onBoot
+          then
+            r.root
+            != null
+            && r.user != null
+            && (lib.hasPrefix "/opt/" r.root || (r.allowHome && r.root == "/Users/${r.user}"))
+            && (r.policyFile == null || lib.all (p: !(lib.hasPrefix "${lib.toLower p}/" "${lib.toLower r.policyFile}/")) [r.root r.stateDirectory])
+          else !r.allowHome
+        )
+      else if isTmp r
       then
         onBoot
         && !hasPolicy r
@@ -148,7 +182,7 @@
     && disjoint
     && (onBoot || cfg.services == {})
     && lib.all serviceOK (builtins.attrValues cfg.services);
-  # 用户进程只执行已登记目录的事务。临时卷使用独立的最小权限挂载程序。
+  # 镜像由管理员管理挂载，策略求值和卷内清理降权到目标用户。
   args = r: action:
     if isTmp r
     then ["${tmpfs}/bin/di-tmpfs" action r.root r.user (toString r.sizeMiB)]
@@ -165,6 +199,7 @@
         "--policy"
         (toString (policy r))
       ]
+      ++ lib.optionals (isImage r) ["--user" r.user "--size-mib" (toString r.sizeMiB)]
       ++ lib.optionals (r.publishAt != null) ["--publish-at" r.publishAt]
       ++ lib.optional r.allowHome "--allow-home"
       ++ lib.optional r.homeAlias "--home-alias"
@@ -213,7 +248,7 @@
       command = toString (bootCommand name r);
       serviceConfig = {
         UserName =
-          if isTmp r
+          if isTmp r || isImage r
           then "root"
           else r.user;
         RunAtLoad = true;

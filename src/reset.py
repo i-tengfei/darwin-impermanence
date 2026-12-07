@@ -16,7 +16,8 @@ from pathlib import Path
 
 from inventory import DATALESS, OPEN, canonical, kind_of, load_policy
 
-COMMANDS = ('enroll', 'reset', 'boot', 'recover', 'rollback', 'history', 'generations', 'disarm', 'ready', 'guard')
+IMAGE_ONLY = ('init', 'open', 'close')
+COMMANDS = IMAGE_ONLY + ('enroll', 'reset', 'boot', 'recover', 'rollback', 'history', 'generations', 'disarm', 'ready', 'guard')
 REGISTRY = 'enrollment.json'
 BOOT_LOCK_TIMEOUT = 10.0
 
@@ -325,6 +326,8 @@ def acquire_locks(command, root, state):
     # Always lock root first. Both descriptors are closed by execute on failure.
     # Retry only flock, never the transaction or an arbitrary EAGAIN from I/O.
     for fd in (root, state):
+        if fd is None:
+            continue
         while True:
             try:
                 fcntl.flock(fd, mode | fcntl.LOCK_NB)
@@ -339,6 +342,11 @@ def acquire_locks(command, root, state):
 
 
 def execute(args):
+    if getattr(args, 'backend', None) == 'apfs-image':
+        import image
+        return image.execute(args)
+    require(args.command not in IMAGE_ONLY and not getattr(args, 'user', None)
+            and not getattr(args, 'size_mib', None), '仅镜像后端支持此操作或参数')
     require(getattr(args, 'backend', 'apfs-swap') == 'apfs-swap', '仅支持 apfs-swap 事务')
     require(sys.platform == 'darwin' and os.geteuid() == os.getuid() != 0,
             '重置仅允许 macOS 普通用户执行')
@@ -407,8 +415,10 @@ def run(argv):
     parser.add_argument('command', choices=COMMANDS)
     parser.add_argument('--root', required=True, help='规范绝对路径')
     parser.add_argument('--state', required=True, help='同卷的独立私有目录')
-    parser.add_argument('--backend', choices=('apfs-swap',), default='apfs-swap')
+    parser.add_argument('--backend', choices=('apfs-swap', 'apfs-image'), default='apfs-swap')
     parser.add_argument('--publish-at', help='专用 tmpfs 发布目录，应用通过其 live 入口访问')
+    parser.add_argument('--user')
+    parser.add_argument('--size-mib', type=int, default=None)
     parser.add_argument('--policy', default=os.environ.get('DI_POLICY'))
     parser.add_argument('--confirm', action='store_true')
     parser.add_argument('--home-alias', action='store_true', help='校验并保护指向发布入口的账号主目录')

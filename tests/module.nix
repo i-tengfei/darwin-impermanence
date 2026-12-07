@@ -67,6 +67,16 @@
         publishAt = "/opt/di-home";
       }
       // extra);
+  # 镜像后端使用独立状态目录和特权挂载任务，用户服务不提权。
+  image = extra:
+    evaluate (boot
+      // {
+        backend = "apfs-image";
+        allowHome = true;
+        root = "/Users/example";
+        stateDirectory = null;
+      }
+      // extra);
   modify = path: value: valid (evaluate (lib.recursiveUpdate dual (lib.setAttrByPath path value)));
   task = (evaluate boot).launchd.daemons.darwin-impermanence;
   valid = result: builtins.all (item: item.assertion) result.assertions;
@@ -86,6 +96,18 @@ in
   assert enabled.launchd.daemons == {};
   assert valid (evaluate boot);
   assert valid (evaluate dual);
+  assert valid (image {});
+  assert (image {}).launchd.daemons.darwin-impermanence.serviceConfig.UserName == "root";
+  assert lib.hasInfix "/opt/darwin-impermanence-default" (image {}).launchd.daemons.darwin-impermanence.command;
+  assert !(valid (image {allowHome = false;}));
+  assert !(valid (image {sizeMiB = 64;}));
+  assert !(valid (image {root = "/Users/other";}));
+  assert !(valid (image {stateDirectory = "/Users/Shared/store";}));
+  assert !(valid (image {snapshots.enable = true;}));
+  assert !(valid (image {
+    files = [];
+    policyFile = "/Users/EXAMPLE/policy.nix";
+  }));
   assert valid gated;
   assert valid (withHome {});
   assert !(valid (withHome {allowHome = false;}));

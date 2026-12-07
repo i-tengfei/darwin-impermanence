@@ -213,7 +213,7 @@ class Reset(unittest.TestCase):
         for invalid in (reg, dict(reg, backend='tmpfs')):
             path.write_text(json.dumps(invalid))
             original = path.read_bytes()
-            for cmd in reset.COMMANDS:
+            for cmd in set(reset.COMMANDS) - set(reset.IMAGE_ONLY):
                 with self.assertRaisesRegex(ValueError, '后端无效'):
                     self.action(cmd)
             self.assertEqual(original, path.read_bytes())
