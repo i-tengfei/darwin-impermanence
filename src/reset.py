@@ -1,7 +1,6 @@
 """Opt-in, unprivileged home resets. The journal and recovery data live outside HOME."""
 import argparse
 import contextlib
-import ctypes
 import fcntl
 import hashlib
 import json
@@ -14,7 +13,7 @@ import sys
 import uuid
 from pathlib import Path
 
-from inventory import DATALESS, OPEN, canonical, components, kind_of, load_policy
+from inventory import DATALESS, OPEN, canonical, kind_of, load_policy
 
 COMMANDS = ('enroll', 'reset', 'boot', 'recover', 'rollback', 'history', 'generations', 'disarm', 'ready', 'guard')
 REGISTRY = 'enrollment.json'
@@ -96,18 +95,6 @@ def lookup(fd, name):
         return None
 
 
-def move(src, name, dst, target):
-    # Never use os.rename as a fallback: on Darwin it can overwrite a new file.
-    libc = ctypes.CDLL(None, use_errno=True)
-    rename = libc.renameatx_np
-    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    if rename(src, os.fsencode(name), dst, os.fsencode(target), 0x00000004):  # RENAME_EXCL
-        code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code), name)
-    os.fsync(src)
-    os.fsync(dst)
-
-
 def plan(rootfd, policy):
     """Prune kept trees. Inspect discarded trees for nested volumes and cloud data."""
     device = os.fstat(rootfd).st_dev
@@ -152,69 +139,7 @@ def check_session(home):
             '目标用户已经登录，停止重置')
 
 
-def transfer(root, vault, index, item, reverse):
-    path, expected, parent = item
-    parts = components(path)
-    slot = str(index)
-    with directory(root, parts[:-1]) as fd:
-        require(identity(os.fstat(fd)) == parent, f'父目录变化 {path!r}')
-        entry, saved = lookup(fd, parts[-1]), lookup(vault, slot)
-        if reverse:
-            if saved is None and entry == expected:
-                return  # Not moved, or already restored before interruption.
-            require(saved == expected and entry is None, f'恢复冲突，保留双方 {path!r}')
-            move(vault, slot, fd, parts[-1])
-        else:
-            require(entry == expected and saved is None, f'执行期间路径变化 {path!r}')
-            move(fd, parts[-1], vault, slot)
-            require(lookup(vault, slot) == expected, f'移动时对象变化 {path!r}')
-
-
-def restore(root, state, reg):
-    token = reg['pending']
-    require(uuid.UUID(token).hex == token, '事务编号无效')
-    with directory(state, [token]) as vault:
-        journal = read_json(vault, 'plan.json')
-        require(journal['binding'] == reg['binding'], '事务绑定不匹配')
-        items = journal['items']
-        # Restore every unambiguous entry even if another name has been reused.
-        failures = []
-        for i in reversed(range(len(items))):
-            try:
-                transfer(root, vault, i, items[i], True)
-            except (ValueError, OSError) as e:
-                failures.append(str(e))
-        require(not failures, f'恢复存在 {len(failures)} 处冲突，解决后执行 recover。{failures[:2]}')
-    reg.update(pending=None, latest=journal['previous'], armed=False)
-    write_json(state, REGISTRY, reg)
-    return {'result': 'restored', 'generation': token, 'armed': False}
-
-
-def transact(root, state, reg, items, boot, snap, home, policy):
-    token = uuid.uuid4().hex
-    os.mkdir(token, 0o700, dir_fd=state)
-    with directory(state, [token]) as vault:
-        journal = dict(binding=reg['binding'], boot=boot, items=items, snapshot=snap,
-                       previous=reg['latest'], policy=reg['policy'])
-        write_json(vault, 'plan.json', journal)
-        reg.update(pending=token)
-        write_json(state, REGISTRY, reg)
-        try:
-            for i, item in enumerate(items):
-                if i % 32 == 0:
-                    check_session(home)
-                transfer(root, vault, i, item, False)
-            check_session(home)
-            require(not plan(root, policy), '重置期间出现新的未声明项')
-        except Exception:
-            restore(root, state, reg)
-            raise
-        reg.update(pending=None, latest=token, boot=boot, ready=boot)
-        write_json(state, REGISTRY, reg)
-    return {'result': 'reset', 'moved': len(items), 'generation': token, 'snapshot': snap}
-
-
-def generations(state, reg, swap):
+def generations(state, reg):
     """List the reachable rollback chain without trusting any unreferenced directory."""
     seen, result = set(), []
     token = reg['latest']
@@ -223,11 +148,8 @@ def generations(state, reg, swap):
         seen.add(token)
         with directory(state, [token]) as vault:
             log = read_json(vault, 'plan.json')
-            if swap:
-                require(log['root'] == reg['binding'][0] and log['uid'] == os.getuid(),
-                        '历史与登记对象不符')
-            else:
-                require(log['binding'] == reg['binding'], '历史与登记对象不符')
+            require(log['root'] == reg['binding'][0] and log['uid'] == os.getuid(),
+                    '历史与登记对象不符')
             result.append(dict(generation=token, boot=log['boot'], snapshot=log['snapshot']))
             token = log['previous']
     return {'generations': result, 'pending': reg['pending']}
@@ -246,62 +168,83 @@ def supervise(program, root, state):
 
 
 def operate(args, root, state, home):
-    backend = getattr(args, 'backend', 'directory')
-    swap = backend == 'apfs-swap'
-    if swap:
-        import apfs
+    import apfs
+    import publication
+    gate = getattr(args, 'publish_at', None)
     base = os.fstat(root)
     binding = [args.root, os.getuid(), identity(base)]
     cmd = args.command
     if lookup(state, REGISTRY) is None:
         require(cmd == 'enroll' and not os.listdir(state), '请先使用空的私有状态目录执行 enroll')
-        reg = dict(binding=binding, pending=None, latest=None, backend=backend)
+        reg = dict(binding=binding, pending=None, latest=None, backend='apfs-swap', publishAt=gate)
     else:
         reg = read_json(state, REGISTRY)
-        require(reg.get('backend', 'directory') == backend, '后端与登记不符')
+        require(reg.get('backend') == 'apfs-swap',
+                '不支持旧版登记。请用旧版完成恢复并解除登记，再用独立空状态目录登记 APFS')
+        require(reg.get('publishAt') == gate, '发布入口与登记不符，请检查 --publish-at')
         require(reg['binding'] == binding or
-                (swap and reg['pending'] and reg['binding'][:2] == binding[:2]),
+                (reg['pending'] and reg['binding'][:2] == binding[:2]),
                 '登记的目录或用户已变化')
-    if cmd in ('ready', 'guard'):
+
+    def check_ready():
         require(reg['armed'] and not reg['pending'] and reg.get('ready') == boot_id(),
                 '本次启动尚未完成重置')
         require(args.policy and fingerprint(load_policy(args.policy)) == reg['policy']
                 and args.snapshot == reg['snapshot'], '就绪规则与登记不符')
+
+    if cmd in ('ready', 'guard'):
+        check_ready()
+        if gate:
+            publication.update(gate, args.root, 'check')
         if cmd == 'guard':
             require(args.program and os.path.isabs(args.program[0]), '需要绝对路径命令')
             supervise(args.program, root, state)
         return {'result': 'ready', 'boot': reg['ready']}
     if cmd == 'generations':
-        return generations(state, reg, swap)
+        return generations(state, reg)
     if cmd == 'history':
         return reg
+
+    def close_gate():
+        if gate:
+            publication.update(gate, args.root, 'close')
+            if reg.get('ready') is not None:
+                reg.update(ready=None)
+                write_json(state, REGISTRY, reg)
+
+    def finish(result):
+        # Registration is durable first. A failed link creation can be retried
+        # with boot, without a second reset or losing same-boot writes.
+        if gate:
+            check_ready()
+            publication.update(gate, args.root, 'open')
+        return result
+
     if cmd == 'disarm':
+        close_gate()
         reg.update(armed=False)
         write_json(state, REGISTRY, reg)
         return {'result': 'disarmed'}
     if reg['pending']:
         require(cmd in ('recover', 'boot'), '上次事务未完成，请先执行 recover')
-        if cmd == 'boot' or swap:
-            check_session(home)
-        if swap:
-            return apfs.recover(args.root, state, reg)
-        return restore(root, state, reg)
+        check_session(home)
+        close_gate()
+        return apfs.recover(args.root, state, reg)
     if cmd == 'recover':
         return {'result': 'nothing-to-recover'}
     if cmd == 'rollback':
-        if swap:
-            check_session(home)
+        check_session(home)
         require(reg['latest'], '没有可回滚的事务')
+        close_gate()
         reg.update(pending=reg['latest'], armed=False)
         write_json(state, REGISTRY, reg)
-        if swap:
-            return apfs.recover(args.root, state, reg)
-        return restore(root, state, reg)
+        return apfs.recover(args.root, state, reg)
     boot = boot_id()
     if cmd != 'enroll':
         require(reg['armed'], '已解除登记，请重新 enroll')
         if cmd == 'boot' and reg['boot'] == boot:
-            return {'result': 'already-processed', 'boot': boot}
+            result = {'result': 'already-processed', 'boot': boot}
+            return finish(result) if reg.get('ready') == boot else result
         check_session(home)
     require(args.policy, '缺少 --policy 或 DI_POLICY')
     policy = load_policy(args.policy)
@@ -317,27 +260,28 @@ def operate(args, root, state, home):
                 if candidate.is_relative_to(args.root):
                     rel = str(candidate.relative_to(args.root))
                     require(policy.classify(rel, 'file')[0] == 'keep', '清单自身不在保留范围')
-    if swap:
-        apfs.preflight(args.root, root)
+    apfs.preflight(args.root, root)
     items = plan(root, policy)
     if cmd == 'enroll':
-        if swap:
-            apfs.tree(root, policy)
+        apfs.tree(root, policy)
+        close_gate()
         reg.update(ready=None)
         reg.update(armed=True, boot=boot, policy=digest, snapshot=args.snapshot)
         write_json(state, REGISTRY, reg)
         return {'result': 'enrolled', 'wouldMove': len(items), 'boot': boot}
+    close_gate()
     if not items:
+        apfs.tree(root, policy)
+        require(not plan(root, policy), '源目录发生变化')
         reg.update(boot=boot, ready=boot)
         write_json(state, REGISTRY, reg)
-        return {'result': 'unchanged', 'boot': boot}
+        return finish({'result': 'unchanged', 'boot': boot})
     snap = snapshot(args.root) if args.snapshot else None
-    if swap:
-        return apfs.transact(args.root, root, state, reg, items, boot, snap, home, policy)
-    return transact(root, state, reg, items, boot, snap, home, policy)
+    return finish(apfs.transact(args.root, root, state, reg, items, boot, snap, home, policy))
 
 
 def execute(args):
+    require(getattr(args, 'backend', 'apfs-swap') == 'apfs-swap', '仅支持 apfs-swap 事务')
     require(sys.platform == 'darwin' and os.geteuid() == os.getuid() != 0,
             '重置仅允许 macOS 普通用户执行')
     require(args.command in ('history', 'generations', 'ready', 'guard') or args.confirm, '写操作需要 --confirm')
@@ -347,6 +291,12 @@ def execute(args):
                 '请使用无软链接的规范绝对路径')
     require(not root.is_relative_to(state) and not state.is_relative_to(root),
             '状态目录与目标目录必须独立')
+    if getattr(args, 'publish_at', None):
+        gate = Path(args.publish_at)
+        require(gate.is_absolute() and str(gate) == args.publish_at and gate.is_relative_to('/opt')
+                and len(gate.parts) > 2 and gate.resolve() == gate and
+                all(not gate.is_relative_to(p) and not p.is_relative_to(gate) for p in (root, state)),
+                '发布入口必须是 /opt 下独立的规范路径')
     account = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     home = root.samefile(account) or root.is_relative_to(account)
     require(not home or args.allow_home, '真实主目录需要 --allow-home')
@@ -384,7 +334,8 @@ def run(argv):
     parser.add_argument('command', choices=COMMANDS)
     parser.add_argument('--root', required=True, help='规范绝对路径')
     parser.add_argument('--state', required=True, help='同卷的独立私有目录')
-    parser.add_argument('--backend', choices=('directory', 'apfs-swap'), default='directory')
+    parser.add_argument('--backend', choices=('apfs-swap',), default='apfs-swap')
+    parser.add_argument('--publish-at', help='专用 tmpfs 发布目录，应用通过其 live 入口访问')
     parser.add_argument('--policy', default=os.environ.get('DI_POLICY'))
     parser.add_argument('--confirm', action='store_true')
     parser.add_argument('--allow-home', action='store_true', help='允许已登记的当前账号主目录')

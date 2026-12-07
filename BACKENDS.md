@@ -2,7 +2,6 @@
 
 | 后端 | 适用目录 | 何时可用 | 回滚范围 |
 |---|---|---|---|
-| `directory` | 原地保留数据，目录本身不能被替换 | 完成逐项移动和复查后 | 移出的未声明项 |
 | `apfs-swap` | 可暂停写入、父目录可写的 APFS 目录 | 准备新树并原子交换后 | 整个目录版本 |
 | `tmpfs` | 可以完全丢失的缓存和构建临时数据 | 内存卷、容量、挂载选项和所有权全部核验后 | 无，卸载或重启即丢失 |
 
@@ -21,7 +20,9 @@
       work = {
         user = "example";
         backend = "apfs-swap";
-        root = "/Users/Shared/example-worker/live";
+        # 工作树只供重置程序访问，应用使用下方临时入口。
+        root = "/Users/Shared/example-worker/data";
+        publishAt = "/opt/example-work";
         stateDirectory = "/Users/Shared/example-worker/vault";
         directories = ["projects"];
         files = ["config/settings.json"];
@@ -40,7 +41,7 @@
       programArguments = [
         "/opt/example/bin/worker"
         "--foreground"
-        "--data" "/Users/Shared/example-worker/live"
+        "--data" "/opt/example-work/live"
         "--cache" "/opt/example-scratch"
       ];
     };
@@ -64,13 +65,24 @@ di-work history
 di-work ready
 di-work generations
 di-tmpfs ready /opt/example-scratch example 256
+di-tmpfs gate-ready /opt/example-work example 1
 ```
+
+## APFS 的可选启动隔离
+
+`publishAt` 指定一个独立的、位于 `/opt/` 下的临时挂载点。启用后，应用应始终通过 `<publishAt>/live` 打开数据。底层 `root` 仍是同卷 APFS 目录，工作树大小不受这个 1 MiB 临时卷限制。未配置时不会额外挂载，直接路径必须由使用方协调访问。
+
+1. 重启后上次的链接随临时卷消失。挂载前底层目录为空且权限为 0000。root 任务只负责创建受保护的 tmpfs 和固定链接 `live → .links/current`。卷根为 root 所有、权限 0711，只有目标用户能进入私有的 `.links`，此时 `current` 尚不存在。
+2. 普通用户的启动任务最多等待挂载 120 秒，超时以 75 退出。重置或核验完成并写入事务记录后，普通用户原子创建 `current` 指向工作树。入口未发布时，通过 `live` 读写会失败。应用可重试，也可通过 `services.*.requires` 等待。不会拦截 GUI、SSH 或无关服务。
+3. 登记绑定发布路径。使用生成的 `di-work` 命令会自动传入 `--publish-at`。独立调用时须在 PATH 提供模块构建的 `di-tmpfs`。改变发布路径前应先用原配置解除登记，保留历史，使用新空状态目录重新登记。登记、重置、解除登记和回滚需要已挂载的入口。
+4. `gate-ready` 只核验挂载结构。应用应检查 `di-work ready`，它还验证启动标识、策略及实际链接。若交换已提交而创建链接失败，排除故障后运行 `di-work boot --confirm` 可在本次启动内重新发布，不重复交换。已有冲突对象会阻止发布，程序不会覆盖它。
+5. 再次交换、解除登记和回滚会先撤下入口。应用已打开的描述符不会被强制撤销。停止配置前请先停止写入并解除登记，停用启动项不会自行卸载挂载。不要把底层路径交给应用，也要排查应用缓存的真实路径、书签及其他别名。此功能保护约定的入口，不能阻止同一用户直接访问底层工作树。
 
 ## APFS 交换的边界
 
-1. 先预检同卷、权限、声明命中、挂载和数据类型。真实主目录或其子目录需要 `allowHome`，且不得存在该用户的活动登录会话。普通账户通常无权写入 `/Users`，无法直接交换整个个人主目录。这种情况下继续使用 `directory` 或采用可写父目录下的独立工作树。请勿放宽系统目录权限。
+1. 先预检同卷、权限、声明命中、挂载和数据类型。真实主目录或其子目录需要 `allowHome`，且不得存在该用户的活动登录会话。普通账户通常无权写入 `/Users`，无法直接交换整个个人主目录。请采用可写父目录下的独立工作树。请勿放宽系统目录权限。
 2. 在状态目录内准备新树。程序用 Darwin 的 `clonefileat` 逐文件克隆，使用 `fcopyfile` 复制目录元数据，在保留范围内重建硬链接，保留软链接自身。跨保留边界的硬链接、其他账户的文件、特殊文件、云占位符和不支持的权限会让操作停止。克隆可能改变 inode，不能依赖原文件 ID、已有书签或应用索引继续有效。
-3. 重新核对源树和目录身份，先写事务记录，再以 `renameatx_np(RENAME_SWAP)` 交换同卷两个目录。单次交换保证路径切换原子性。克隆和扫描不提供整个树的原子快照，必须让写入者静止。元数据越多，准备时间越长。切换前失败可能留下未启用的暂存树。
+3. 重新核对源树和目录身份，先写事务记录，再以 `renameatx_np(RENAME_SWAP)` 交换同卷两个目录。交换后再次通过旧树描述符复查源数据，发现扫描与交换之间的变更时撤销交换并停止发布。单次交换保证路径切换原子性。克隆和扫描不提供整个树的原子快照，必须让写入者静止。元数据越多，准备时间越长。切换前失败可能留下未启用的暂存树。
 4. `rollback --confirm` 会交换回整个旧版本，切换之后对保留文件的编辑也会从当前路径移出。新版本保留在事务目录的 `tree` 中。启动中断时，程序会先按两个目录的身份判断交换是否发生，再恢复旧版本。恢复后解除登记。历史和暂存数据均占用空间，不会自动清除。
 
 ## tmpfs 约束
@@ -88,4 +100,4 @@ di-tmpfs ready /opt/example-scratch example 256
 
 ## 测试范围
 
-`tests/backends.nix` 使用真实 nix-darwin 构建两个后端及服务入口。将构建结果链接到专用测试目录的 `bundle` 后，从该目录运行 `tests/integration.sh`。脚本验证服务等待、持锁互斥、缺少临时卷时阻止服务及整树回滚。它不会以管理员身份挂载卷或安装系统任务。实际 tmpfs 挂载需另行在空目录测试。
+`tests/backends.nix` 使用真实 nix-darwin 构建两个后端及服务入口。将构建结果链接到专用测试目录的 `bundle` 后，从该目录运行 `tests/integration.sh`。脚本验证服务等待、持锁互斥、缺少临时卷时阻止服务及整树回滚。它不会以管理员身份挂载卷或安装系统任务。`tests/gate.sh` 另行验证真实挂载。它要求在全新的 `/Users/Shared/di-gate.随机后缀` 下放置源码与原生助手，由管理员预先在 `/opt/di-gate-相同后缀` 准备 1 MiB 的 gate 卷，脚本本身以普通用户运行。完成后由挂载方卸载该测试卷。

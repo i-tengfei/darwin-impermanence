@@ -43,7 +43,7 @@ def tree(src, policy, target=None):
         require(st.st_dev == device and not getattr(st, 'st_flags', 0) & DATALESS,
                 f'拒绝嵌套挂载或云占位项 {path!r}')
         fields = (path, st.st_ino, st.st_mode, st.st_size, st.st_uid, st.st_gid,
-                  st.st_ctime_ns, st.st_mtime_ns, st.st_nlink, st.st_flags)
+                  st.st_ctime_ns if path else None, st.st_mtime_ns, st.st_nlink, st.st_flags)
         digest.update(repr(fields).encode('utf-8', 'surrogateescape') + b'\0')
 
     def metadata(a, b, path):
@@ -165,6 +165,10 @@ def transact(path, root, state, reg, items, boot, snap, home, policy):
             try:
                 exchange(fd, name, vault)
                 require((lookup(fd, name), lookup(vault, 'tree')) == (new, old), '交换校验失败')
+                # rename changes the root's ctime. Recheck the old tree via its
+                # pinned fd to catch writes between the last scan and the swap.
+                require(initial == tree(root, policy) and items == plan(root, policy),
+                        '交换期间源目录发生变化，撤销交换')
                 check_session(home)
             except Exception:
                 recover(path, state, reg)

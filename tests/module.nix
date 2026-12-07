@@ -56,6 +56,8 @@
       programArguments = ["/usr/bin/true"];
     };
   };
+  # 发布卷与工作树分别以管理员和普通用户运行，不允许复用缓存挂载点。
+  gated = evaluate (lib.recursiveUpdate dual {roots.data.publishAt = "/opt/di-data";});
   modify = path: value: valid (evaluate (lib.recursiveUpdate dual (lib.setAttrByPath path value)));
   task = (evaluate boot).launchd.daemons.darwin-impermanence;
   valid = result: builtins.all (item: item.assertion) result.assertions;
@@ -75,6 +77,14 @@ in
   assert enabled.launchd.daemons == {};
   assert valid (evaluate boot);
   assert valid (evaluate dual);
+  assert valid gated;
+  assert gated.launchd.daemons.darwin-impermanence-gate-data.serviceConfig.UserName == "root";
+  assert gated.launchd.daemons.darwin-impermanence-root-data.serviceConfig.UserName == "example";
+  assert !(modify ["roots" "data" "publishAt"] "/opt/scratch/test");
+  assert !(modify ["roots" "data" "publishAt"] "/Users/example/live");
+  assert !(modify ["roots" "tmp" "publishAt"] "/opt/no");
+  assert !(builtins.tryEval (modify ["roots" "data" "backend"] "directory")).success;
+  assert lib.hasInfix "apfs-swap" task.command;
   assert (evaluate dual).launchd.daemons.darwin-impermanence-root-tmp.serviceConfig.UserName == "root";
   assert !(modify ["roots" "tmp" "files"] ["bad"]);
   assert !(modify ["roots" "tmp" "root"] "/Users/example");

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import reset
+import apfs
 
 
 @unittest.skipUnless(sys.platform == 'darwin' and os.getuid() != 0, 'Darwin user required')
@@ -53,7 +54,7 @@ class Reset(unittest.TestCase):
         (self.root/'new').touch()
         self.assertEqual(self.action('boot')['result'], 'already-processed')
         self.action('rollback', policy=None)
-        self.assertTrue((self.root/'new').exists())
+        self.assertFalse((self.root/'new').exists())
         self.assertTrue((self.root/'dangling').is_symlink())
         self.assertEqual((self.root/'cache/data').stat().st_ino, self.identity)
         self.assertFalse(self.action('history')['armed'])
@@ -98,25 +99,25 @@ class Reset(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.action('enroll')
 
-    def test_error_restores_prefix(self):
+    def test_exchange_error_restores_source(self):
         self.action('enroll')
-        real = reset.move
-        def fail(src, name, dst, target):
-            if name == 'cache':
+        real = apfs.exchange
+        def fail(*args):
+            real(*args)
+            if not (self.root/'loose').exists():
                 raise OSError('interrupted')
-            real(src, name, dst, target)
-        with patch('reset.move', side_effect=fail), self.assertRaises(OSError):
+        with patch('apfs.exchange', side_effect=fail), self.assertRaises(OSError):
             self.action('reset')
         self.assertTrue((self.root/'.config/drop').exists())
         self.assertIsNone(self.action('history')['pending'])
 
     def test_crash_recovery_without_policy(self):
         self.action('enroll')
-        real = reset.move
+        real = apfs.exchange
         def interrupt(*args):
             real(*args)
             raise SystemExit()
-        with patch('reset.move', side_effect=interrupt), self.assertRaises(SystemExit):
+        with patch('apfs.exchange', side_effect=interrupt), self.assertRaises(SystemExit):
             self.action('reset')
         self.assertTrue(self.action('history')['pending'])
         self.assertFalse((self.root/'.config/drop').exists())
@@ -125,27 +126,23 @@ class Reset(unittest.TestCase):
         self.assertTrue((self.root/'.config/drop').exists())
         self.assertEqual(self.action('recover')['result'], 'nothing-to-recover')
 
-    def test_rollback_never_overwrites(self):
+    def test_rollback_preserves_new_tree(self):
         self.action('enroll')
-        self.action('reset')
-        new = self.root/'loose'
-        new.write_text('new data')
-        with self.assertRaises(ValueError):
-            self.action('rollback')
-        self.assertEqual(new.read_text(), 'new data')
-        self.assertTrue((self.root/'cache/data').exists())
-        new.rename(self.root/'renamed')
-        self.action('recover')
-        self.assertEqual(new.read_text(), 'loose')
+        generation = self.action('reset')['generation']
+        (self.root/'loose').write_text('new data')
+        self.action('rollback')
+        self.assertEqual((self.root/'loose').read_text(), 'loose')
+        self.assertEqual((self.state/generation/'tree/loose').read_text(), 'new data')
 
-    def test_symlink_parent_on_restore(self):
+    def test_replaced_archive_is_rejected(self):
         self.action('enroll')
-        self.action('reset')
-        (self.root/'.config').rename(self.root/'real')
-        (self.root/'.config').symlink_to(self.base)
+        archive = self.state/self.action('reset')['generation']/'tree'
+        archive.rename(archive.with_name('saved'))
+        archive.symlink_to(self.base)
         with self.assertRaises(ValueError):
             self.action('rollback')
-        self.assertFalse((self.base/'drop').exists())
+        self.assertTrue(archive.is_symlink())
+        self.assertFalse((self.root/'loose').exists())
 
     def test_multiple_generations(self):
         self.action('enroll')
@@ -206,15 +203,24 @@ class Reset(unittest.TestCase):
              self.assertRaises(ValueError):
             reset.check_session(True)
 
-    def test_exclusive_move(self):
-        fd = os.open(self.root, reset.OPEN)
-        try:
-            with self.assertRaises(FileExistsError):
-                reset.move(fd, 'loose', fd, 'pointer')
-            self.assertTrue((self.root/'pointer').is_symlink())
+    def test_old_enrollments_are_never_reinterpreted(self):
+        self.action('enroll')
+        path = self.state/'enrollment.json'
+        reg = json.loads(path.read_text())
+        reg['backend'] = 'directory'
+        for legacy in [reg, {k:v for k,v in reg.items() if k != 'backend'}]:
+            path.write_text(json.dumps(legacy))
+            original = path.read_bytes()
+            for cmd in reset.COMMANDS:
+                with self.assertRaisesRegex(ValueError, '旧版登记'):
+                    self.action(cmd)
+            self.assertEqual(original, path.read_bytes())
             self.assertTrue((self.root/'loose').exists())
-        finally:
-            os.close(fd)
+
+    def test_removed_backend(self):
+        with self.assertRaisesRegex(ValueError, 'apfs-swap'):
+            self.action('enroll', backend='directory')
+        self.assertFalse(self.state.exists())
 
     def test_lock_across_states(self):
         self.action('enroll')
