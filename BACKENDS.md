@@ -78,6 +78,35 @@ di-tmpfs gate-ready /opt/example-work example 1
 4. `gate-ready` 只核验挂载结构。应用应检查 `di-work ready`，它还验证启动标识、策略及实际链接。若交换已提交而创建链接失败，排除故障后运行 `di-work boot --confirm` 可在本次启动内重新发布，不重复交换。已有冲突对象会阻止发布，程序不会覆盖它。
 5. 再次交换、解除登记和回滚会先撤下入口。应用已打开的描述符不会被强制撤销。停止配置前请先停止写入并解除登记，停用启动项不会自行卸载挂载。不要把底层路径交给应用，也要排查应用缓存的真实路径、书签及其他别名。此功能保护约定的入口，不能阻止同一用户直接访问底层工作树。
 
+## 实验账号的标准主目录路径
+
+仅在独立测试账号上使用 `homeAlias`。保持账号数据库中的 `/Users/<用户名>` 不变，由管理员在事先确认不存在的该路径准备一条 root 持有的绝对符号链接，目标必须恰好为 `<publishAt>/live`。模块只验证此链接，不负责创建账号、替换已有目录或迁移个人数据。不要将现有主账号改成这种布局。
+
+```nix
+# 调用方为独立测试账号提供专用工作树，主目录入口由管理员另行准备。
+programs.darwin-impermanence = {
+  enable = true;
+  mode = "onBoot";
+  roots.home = {
+    user = "di_example";
+    backend = "apfs-swap";
+    root = "/Users/Shared/di-store.example/data";
+    stateDirectory = "/Users/Shared/di-store.example/vault";
+    publishAt = "/opt/di-home-example";
+    homeAlias = true;
+    allowHome = true;
+    directories = ["Documents"];
+    files = [".config/keep"];
+  };
+};
+```
+
+- 工作树与状态目录应位于 `/Users/Shared/` 下由测试用户独占的私有父目录。清单及其依赖必须在工作树、账号入口、挂载点和恢复区之外。启动时优先使用内联声明，避免依赖尚未发布的主目录。
+- 每个账号只配置一个这样的入口。生成的 `di-home` 自动传入 `--home-alias --allow-home --publish-at`。预览读取底层工作树。登记绑定账号路径，关闭入口后仍执行主目录会话检查。入口未发布时读写会失败。若 GUI 或终端已登录，程序会拒绝重置，需在会话退出后处理。模块不会暂停登录。
+- 普通应用按 `/Users/di_example` 访问，依次经过 `/opt/di-home-example/live` 和临时卷上的私有链接。入口就绪检查会比对账号路径和工作树身份。回滚或解除登记后入口关闭，重新登记不会立即发布。
+- 在 macOS 26.3 的独立非登录账号上，验证了 `getpwuid`、`NSHomeDirectory`、`NSHomeDirectoryForUser`、`FileManager`、波浪号和环境变量。清除 HOME 后仍可通过原生 API 读取。验证还包括 Foundation 原子写入、卸载后阻止经账号路径读写、同次启动重新挂载与两代回滚。测试构建见 [home.nix](tests/home.nix)，非沙盒原生探针见 [home-probe.m](tests/home-probe.m)。
+- **已复现的绕过路径**。在发布期间调用 `realpath` 可以得到底层 APFS 路径，入口关闭后同一用户依然能通过此路径读取数据。旧文件描述符、书签和缓存的物理路径不能靠符号链接撤销。该实验只覆盖路径透明性。未验证实际账号跨重启登录、SSH 登录、钥匙串、iCloud 或沙盒容器。[Apple 对 NSHomeDirectory 的说明](https://developer.apple.com/documentation/foundation/nshomedirectory%28%29)指出沙盒应用可能得到应用容器路径。
+
 ## APFS 交换的边界
 
 1. 先预检同卷、权限、声明命中、挂载和数据类型。真实主目录或其子目录需要 `allowHome`，且不得存在该用户的活动登录会话。普通账户通常无权写入 `/Users`，无法直接交换整个个人主目录。请采用可写父目录下的独立工作树。请勿放宽系统目录权限。

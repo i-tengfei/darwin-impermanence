@@ -31,6 +31,8 @@
     # 应用只使用该目录下的 live，重启后必须重新发布才能访问工作树。
     publishAt = optional absolute;
     sizeMiB = optional (types.ints.between 1 1048576);
+    # 仅接受已由管理员准备的账号路径，模块不迁移或替换现有主目录。
+    homeAlias = lib.mkEnableOption "通过受保护的 /Users/<用户名> 链接发布实验账号的主目录";
     allowHome = lib.mkEnableOption "允许登记自己的主目录或其子目录";
     snapshots.enable = lib.mkEnableOption "要求先创建且核验 Time Machine 本地快照";
     policyFile = optional absolute;
@@ -65,6 +67,7 @@
     || cfg.backend != "apfs-swap"
     || cfg.publishAt != null
     || cfg.stateDirectory != null
+    || cfg.homeAlias
     || cfg.allowHome
     || cfg.snapshots.enable
     || cfg.sizeMiB != null;
@@ -99,7 +102,22 @@
           else !r.allowHome && !r.snapshots.enable
         )
     )
-    && (!onBoot || (r.user != null && r.user != "root" && r.root != null));
+    && (!onBoot || (r.user != null && r.user != "root" && r.root != null))
+    # 主目录入口关闭时，交换引擎仍须可读取工作树、恢复区和清单。
+    && (!r.homeAlias
+      || (
+        onBoot
+        && !isTmp r
+        && r.allowHome
+        && r.publishAt != null
+        && lib.hasPrefix "/Users/Shared/" r.root
+        && lib.hasPrefix "/Users/Shared/" r.stateDirectory
+        && (r.policyFile
+          == null
+          || lib.all (p:
+            !(lib.hasPrefix "${lib.toLower p}/" "${lib.toLower r.policyFile}/"))
+          [r.root r.stateDirectory r.publishAt "/Users/${r.user}"])
+      ));
   # 不允许将某个恢复区或挂载点置于另一个受管范围中。
   paths = builtins.filter (x: x != null) (lib.concatMap (r: [r.root r.stateDirectory r.publishAt]) values);
   disjoint = lib.all (p:
@@ -122,6 +140,11 @@
     && !(cfg.roots ? default)
     && lib.all (n: label.check n) (builtins.attrNames (roots // cfg.services))
     && lib.all valid values
+    # 每个账号只能绑定一个主目录入口。
+    && (let
+      users = map (r: r.user) (builtins.filter (r: r.homeAlias) values);
+    in
+      lib.length users == lib.length (lib.unique users))
     && disjoint
     && (onBoot || cfg.services == {})
     && lib.all serviceOK (builtins.attrValues cfg.services);
@@ -144,6 +167,7 @@
       ]
       ++ lib.optionals (r.publishAt != null) ["--publish-at" r.publishAt]
       ++ lib.optional r.allowHome "--allow-home"
+      ++ lib.optional r.homeAlias "--home-alias"
       ++ lib.optional r.snapshots.enable "--snapshot"
       ++ lib.optional (action == "boot") "--confirm";
   # 特权任务只准备空的易失入口，策略求值和发布仍由普通用户完成。
@@ -269,7 +293,7 @@ in {
     assertions = [
       {
         assertion = usable;
-        message = "请检查后端、用户、规则、目录重叠和服务依赖。tmpfs 和 publishAt 仅支持 /opt 下的独立专用入口。";
+        message = "请检查后端、用户、规则、目录重叠和服务依赖。tmpfs 和 publishAt 仅支持 /opt 下的独立专用入口。homeAlias 需要 allowHome、publishAt 和 /Users/Shared 下的独立目录。";
       }
     ];
     environment.systemPackages =

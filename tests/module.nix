@@ -58,6 +58,15 @@
   };
   # 发布卷与工作树分别以管理员和普通用户运行，不允许复用缓存挂载点。
   gated = evaluate (lib.recursiveUpdate dual {roots.data.publishAt = "/opt/di-data";});
+  # 只有受保护的 APFS 目录可绑定账号，策略应在入口关闭时仍可读取。
+  withHome = extra:
+    evaluate (boot
+      // {
+        allowHome = true;
+        homeAlias = true;
+        publishAt = "/opt/di-home";
+      }
+      // extra);
   modify = path: value: valid (evaluate (lib.recursiveUpdate dual (lib.setAttrByPath path value)));
   task = (evaluate boot).launchd.daemons.darwin-impermanence;
   valid = result: builtins.all (item: item.assertion) result.assertions;
@@ -78,6 +87,15 @@ in
   assert valid (evaluate boot);
   assert valid (evaluate dual);
   assert valid gated;
+  assert valid (withHome {});
+  assert !(valid (withHome {allowHome = false;}));
+  assert !(valid (withHome {publishAt = null;}));
+  assert !(valid (withHome {root = "/Users/example";}));
+  assert !(valid (withHome {
+    files = [];
+    policyFile = "/Users/EXAMPLE/policy.nix";
+  }));
+  assert !(modify ["roots" "tmp" "homeAlias"] true);
   assert gated.launchd.daemons.darwin-impermanence-gate-data.serviceConfig.UserName == "root";
   assert gated.launchd.daemons.darwin-impermanence-root-data.serviceConfig.UserName == "example";
   assert !(modify ["roots" "data" "publishAt"] "/opt/scratch/test");

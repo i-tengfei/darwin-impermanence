@@ -169,7 +169,30 @@ def supervise(program, root, state):
     raise SystemExit(code if code >= 0 else 128 - code)
 
 
-def operate(args, root, state, home):
+def account_alias(user, gate):
+    """Never infer home protection from a symlink that disappears on reboot."""
+    path = Path(user.pw_dir)
+    require(gate and path.parent == Path('/Users') and path.name == user.pw_name
+            and str(path) == user.pw_dir, '账号主目录必须为 /Users/<用户名>，并配置发布入口')
+    parent = path.parent.lstat()
+    require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == 0 and not parent.st_mode & 0o022
+            and not os.access(path.parent, os.W_OK), '主目录的父目录不受保护')
+    entry = path.lstat()
+    require(stat.S_ISLNK(entry.st_mode) and entry.st_uid == 0
+            and os.readlink(path) == str(Path(gate) / 'live'), '账号入口必须由 root 持有并指向指定的 live')
+    return str(path)
+
+
+def validate_alias_policy(file, alias, root, state, gate):
+    # A policy under the alias cannot be re-read after withdrawal.
+    for candidate in (Path(file).absolute(), Path(file).absolute().parent / 'policy.local.json'):
+        for path in (candidate, candidate.resolve()):
+            require(not any(canonical(str(path) + '/').startswith(canonical(str(p) + '/'))
+                            for p in (alias, root, state, gate)),
+                    '主目录发布需要独立于账号入口、工作树、恢复区和挂载点的清单')
+
+
+def operate(args, root, state, home, alias=None):
     import apfs
     import publication
     gate = getattr(args, 'publish_at', None)
@@ -178,14 +201,19 @@ def operate(args, root, state, home):
     cmd = args.command
     if lookup(state, REGISTRY) is None:
         require(cmd == 'enroll' and not os.listdir(state), '请先使用空的私有状态目录执行 enroll')
-        reg = dict(binding=binding, pending=None, latest=None, backend='apfs-swap', publishAt=gate)
+        reg = dict(binding=binding, pending=None, latest=None, backend='apfs-swap', publishAt=gate, homeAlias=alias)
     else:
         reg = read_json(state, REGISTRY)
         require(reg.get('backend') == 'apfs-swap', '登记记录的后端无效')
+        require(reg.get('homeAlias') == alias, '主目录入口与登记不符')
         require(reg.get('publishAt') == gate, '发布入口与登记不符，请检查 --publish-at')
         require(reg['binding'] == binding or
                 (reg['pending'] and reg['binding'][:2] == binding[:2]),
                 '登记的目录或用户已变化')
+
+    def verify_alias():
+        if alias:
+            require(account_alias(pwd.getpwuid(os.getuid()), gate) == alias, '账号入口发生变化')
 
     def check_ready():
         require(reg['armed'] and not reg['pending'] and reg.get('ready') == boot_id(),
@@ -197,6 +225,8 @@ def operate(args, root, state, home):
         check_ready()
         if gate:
             publication.update(gate, args.root, 'check')
+            if alias:
+                require(os.path.samefile(alias, args.root), '主目录尚未就绪')
         if cmd == 'guard':
             require(args.program and os.path.isabs(args.program[0]), '需要绝对路径命令')
             supervise(args.program, root, state)
@@ -208,6 +238,9 @@ def operate(args, root, state, home):
 
     def close_gate():
         if gate:
+            if alias:
+                verify_alias()
+                check_session(True)
             publication.update(gate, args.root, 'close')
             if reg.get('ready') is not None:
                 reg.update(ready=None)
@@ -218,6 +251,9 @@ def operate(args, root, state, home):
         # with boot, without a second reset or losing same-boot writes.
         if gate:
             check_ready()
+            verify_alias()
+            if alias and not os.path.exists(alias):
+                check_session(True)
             publication.update(gate, args.root, 'open')
         return result
 
@@ -319,16 +355,32 @@ def execute(args):
                 and len(gate.parts) > 2 and gate.resolve() == gate and
                 all(not gate.is_relative_to(p) and not p.is_relative_to(gate) for p in (root, state)),
                 '发布入口必须是 /opt 下独立的规范路径')
-    account = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
-    home = root.samefile(account) or root.is_relative_to(account)
-    require(not home or args.allow_home, '真实主目录需要 --allow-home')
-    require(home or (len(root.parts) >= 4 and str(root).startswith(
-        ('/private/tmp/', '/private/var/folders/', '/Users/Shared/', '/opt/'))),
-        '仅支持自己的主目录、自有子目录或指定区域下的专用目录')
-    require(not account.is_relative_to(root) or home, '拒绝主目录的祖先')
-    require(not (home and state.is_relative_to(account)), '状态目录不能放在主目录内')
-    require(not home or canonical(str(state)).startswith('/users/shared/'),
-            '真实主目录的恢复区需位于 /Users/Shared 下')
+    user = pwd.getpwuid(os.getuid())
+    account = Path(user.pw_dir)
+    alias = None
+    if getattr(args, 'home_alias', False):
+        require(args.allow_home, '主目录入口需要 --allow-home')
+        alias = account_alias(user, getattr(args, 'publish_at', None))
+        require(all(p.is_relative_to('/Users/Shared') and len(p.parts) >= 5
+                    for p in (root, state)), '主目录工作树与恢复区需位于 /Users/Shared 的专用子目录')
+        if args.policy and args.command in ('enroll', 'boot', 'reset', 'ready', 'guard'):
+            validate_alias_policy(args.policy, alias, root, state, gate)
+        home = True
+    else:
+        # While live is dangling, samefile cannot identify a managed home.
+        if account.is_symlink() and getattr(args, 'publish_at', None):
+            require(canonical(os.readlink(account)) != canonical(str(gate / 'live')),
+                    '账号入口需要 --home-alias')
+        account = account.resolve()
+        home = (account.exists() and root.samefile(account)) or root.is_relative_to(account)
+        require(not home or args.allow_home, '真实主目录需要 --allow-home')
+        require(home or (len(root.parts) >= 4 and str(root).startswith(
+            ('/private/tmp/', '/private/var/folders/', '/Users/Shared/', '/opt/'))),
+            '仅支持自己的主目录、自有子目录或指定区域下的专用目录')
+        require(not account.is_relative_to(root) or home, '拒绝主目录的祖先')
+        require(not (home and state.is_relative_to(account)), '状态目录不能放在主目录内')
+        require(not home or canonical(str(state)).startswith('/users/shared/'),
+                '真实主目录的恢复区需位于 /Users/Shared 下')
     with contextlib.ExitStack() as stack:
         system = os.open('/', OPEN)
         stack.callback(os.close, system)
@@ -347,7 +399,7 @@ def execute(args):
         acquire_locks(args.command, rfd, sfd)
         require(os.path.samestat(root.stat(), rs) and os.path.samestat(state.stat(), ss),
                 '目标或状态目录在取得锁之前发生变化')
-        return operate(args, rfd, sfd, home)
+        return operate(args, rfd, sfd, home, alias)
 
 
 def run(argv):
@@ -359,6 +411,7 @@ def run(argv):
     parser.add_argument('--publish-at', help='专用 tmpfs 发布目录，应用通过其 live 入口访问')
     parser.add_argument('--policy', default=os.environ.get('DI_POLICY'))
     parser.add_argument('--confirm', action='store_true')
+    parser.add_argument('--home-alias', action='store_true', help='校验并保护指向发布入口的账号主目录')
     parser.add_argument('--allow-home', action='store_true', help='允许已登记的当前账号主目录')
     parser.add_argument('--snapshot', action='store_true', help='要求可核验的新 Time Machine 快照')
     program = []

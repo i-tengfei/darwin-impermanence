@@ -150,6 +150,8 @@ test -e "$base/home/.config/example/session"
 
 ### 真实主目录的限制
 
+对于独立的非登录测试账号，实验选项 [`homeAlias`](BACKENDS.md#实验账号的标准主目录路径) 可以保持 `/Users/<用户名>` 路径，使用普通的主目录 API 访问已发布数据。模块不创建账号或改写现有主目录。已验证普通进程的路径解析和读写，尚未验收图形登录、沙盒应用或钥匙串。
+
 普通账号通常无法写入 `/Users`，无法交换整个真实主目录。建议在独立工作树中应用规则，真实主目录继续使用只读预览。不要把系统账号的 Home 改为临时入口。主目录内的子目录仍需 `allowHome = true` 和 `--allow-home`，恢复区须在 `/Users/Shared/` 下。检测到活动图形或终端会话时会拒绝重置。APFS 交换拒绝标准云同步根目录。
 
 模块不拦截登录。直接访问底层目录、书签解析出的真实路径以及已经打开的文件描述符都可能绕过临时入口。先独立备份，停止其他写入者。模块不提供安全擦除或针对同一账号恶意进程的隔离。
@@ -162,7 +164,7 @@ test -e "$base/home/.config/example/session"
 
 ```sh
 python3 -B -m unittest discover -s tests -v
-alejandra --check flake.nix module.nix examples/policy.nix tests/module.nix tests/boot.nix tests/backends.nix native/default.nix
+alejandra --check flake.nix module.nix examples/policy.nix tests/module.nix tests/boot.nix tests/backends.nix tests/home.nix native/default.nix
 # 若本地配置了 <nixpkgs>，可测试模块开关和生成的软件包。
 nix-instantiate --eval --strict -E '(import ./tests/module.nix { pkgs = import <nixpkgs> {}; }).name'
 ```
