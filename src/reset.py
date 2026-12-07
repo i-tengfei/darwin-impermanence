@@ -10,6 +10,7 @@ import signal
 import stat
 import subprocess
 import sys
+from time import monotonic, sleep
 import uuid
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from inventory import DATALESS, OPEN, canonical, kind_of, load_policy
 
 COMMANDS = ('enroll', 'reset', 'boot', 'recover', 'rollback', 'history', 'generations', 'disarm', 'ready', 'guard')
 REGISTRY = 'enrollment.json'
+BOOT_LOCK_TIMEOUT = 10.0
 
 
 def require(condition, message):
@@ -279,6 +281,27 @@ def operate(args, root, state, home):
     return finish(apfs.transact(args.root, root, state, reg, items, boot, snap, home, policy))
 
 
+def acquire_locks(command, root, state):
+    """A polling ready check may hold both shared locks as boot starts."""
+    shared = command in ('guard', 'ready', 'history', 'generations')
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    deadline = monotonic() + BOOT_LOCK_TIMEOUT
+    # Always lock root first. Both descriptors are closed by execute on failure.
+    # Retry only flock, never the transaction or an arbitrary EAGAIN from I/O.
+    for fd in (root, state):
+        while True:
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                if command != 'boot':
+                    raise
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('启动等待目录锁超时，未执行重置') from error
+                sleep(min(0.05, remaining))
+
+
 def execute(args):
     require(getattr(args, 'backend', 'apfs-swap') == 'apfs-swap', '仅支持 apfs-swap 事务')
     require(sys.platform == 'darwin' and os.geteuid() == os.getuid() != 0,
@@ -321,10 +344,9 @@ def execute(args):
             require(not any(os.path.samestat(p.stat(), disallowed) for p in [path, *path.parents]),
                     '状态目录与目标目录不能重叠')
         # Serialize even across two independently enrolled state paths.
-        lock = fcntl.LOCK_SH if args.command in ('guard', 'ready', 'history', 'generations') else fcntl.LOCK_EX
-        fcntl.flock(rfd, lock | fcntl.LOCK_NB)
-        fcntl.flock(sfd, lock | fcntl.LOCK_NB)
-        require(os.path.samestat(root.stat(), rs), '目标在取得锁之前发生变化')
+        acquire_locks(args.command, rfd, sfd)
+        require(os.path.samestat(root.stat(), rs) and os.path.samestat(state.stat(), ss),
+                '目标或状态目录在取得锁之前发生变化')
         return operate(args, rfd, sfd, home)
 
 

@@ -4,6 +4,8 @@ import os
 import pwd
 from pathlib import Path
 import sys
+import subprocess
+import time
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -221,6 +223,67 @@ class Reset(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'apfs-swap'):
             self.action('enroll', backend='tmpfs')
         self.assertFalse(self.state.exists())
+
+    def test_boot_waits_for_concurrent_ready(self):
+        self.action('enroll')
+        self.boot.return_value = 'two'
+        # Signal from boot_id, after the real ready command has taken its locks.
+        code = """
+import reset, sys
+def pause():
+    print('locked', flush=True)
+    sys.stdin.readline()
+    return 'two'
+reset.boot_id = pause
+sys.exit(reset.run(['ready', '--root', sys.argv[1], '--state', sys.argv[2],
+                    '--policy', sys.argv[3]]))
+"""
+        with subprocess.Popen([sys.executable, '-B', '-c', code, self.root, self.state, self.policy],
+                              cwd=Path(reset.__file__).parent, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as reader:
+            try:
+                self.assertEqual(reader.stdout.readline().strip(), 'locked')
+                sleep = time.sleep
+                def release(delay):
+                    if reader.poll() is None:
+                        reader.stdin.write('done\n')
+                        reader.stdin.flush()
+                        reader.wait(timeout=5)
+                    sleep(delay)
+                with patch('reset.sleep', side_effect=release) as wait:
+                    self.assertEqual(self.action('boot')['result'], 'reset')
+                    self.assertTrue(wait.called)
+                self.assertEqual(reader.returncode, 2)
+                self.assertIn('尚未完成重置', reader.stderr.read())
+            finally:
+                if reader.poll() is None:
+                    reader.kill()
+        self.assertEqual(self.action('ready')['result'], 'ready')
+        self.assertEqual(len(self.action('generations')['generations']), 1)
+
+    def test_boot_lock_timeout_preserves_state_and_releases_root(self):
+        self.action('enroll')
+        self.boot.return_value = 'two'
+        for path in (self.root, self.state):
+            with self.subTest(path=path):
+                fd = os.open(path, reset.OPEN)
+                try:
+                    reset.fcntl.flock(fd, reset.fcntl.LOCK_SH | reset.fcntl.LOCK_NB)
+                    with patch('reset.BOOT_LOCK_TIMEOUT', 0.05), self.assertRaises(TimeoutError):
+                        self.action('boot')
+                    self.assertTrue((self.root/'loose').exists())
+                    self.assertIsNone(self.action('history')['ready'])
+                finally:
+                    os.close(fd)
+        self.assertEqual(self.action('boot')['result'], 'reset')
+
+    def test_boot_never_retries_transaction(self):
+        self.action('enroll')
+        self.boot.return_value = 'two'
+        with patch('apfs.transact', side_effect=BlockingIOError()) as txn:
+            with self.assertRaises(BlockingIOError):
+                self.action('boot')
+            txn.assert_called_once()
 
     def test_lock_across_states(self):
         self.action('enroll')
