@@ -8,6 +8,10 @@
         ../module.nix
         {
           options = {
+            launchd.daemons = lib.mkOption {
+              type = lib.types.attrsOf lib.types.attrs;
+              default = {};
+            };
             environment.systemPackages = lib.mkOption {
               type = lib.types.listOf lib.types.package;
               default = [];
@@ -27,6 +31,16 @@
     enable = true;
     policyFile = "/some home/private/policy.nix";
   };
+  # 使用含空格的路径验证命令参数转义和非特权任务。
+  boot = {
+    enable = true;
+    mode = "onBoot";
+    user = "example";
+    root = "/Users/Shared/test home/root";
+    stateDirectory = "/Users/Shared/test home/state";
+    files = ["keep"];
+  };
+  task = (evaluate boot).launchd.daemons.darwin-impermanence;
   valid = result: builtins.all (item: item.assertion) result.assertions;
   invalidPath = policyFile:
     !(builtins.tryEval (valid (evaluate {
@@ -41,6 +55,14 @@ in
     policyFile = "/external.json";
     files = ["a"];
   }));
+  assert enabled.launchd.daemons == {};
+  assert valid (evaluate boot);
+  assert !(valid (evaluate (boot // {user = "root";})));
+  assert !(valid (evaluate (boot // {stateDirectory = null;})));
+  assert !(valid (evaluate (boot // {stateDirectory = boot.root;})));
+  assert task.serviceConfig.UserName == "example" && task.serviceConfig.RunAtLoad && !task.serviceConfig.KeepAlive;
+  assert lib.hasInfix "'/Users/Shared/test home/root'" task.command;
+  assert !(lib.hasInfix "--allow-home" task.command);
   assert invalidPath "relative.nix";
   assert invalidPath "${../examples/policy.nix}";
   assert valid enabled && valid external;

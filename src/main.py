@@ -1,4 +1,4 @@
-"""只读命令行。报告仅输出到 stdout，进度输出到 stderr。"""
+"""默认只读。报告仅输出到 stdout，进度输出到 stderr。"""
 import argparse
 import json
 import os
@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from inventory import Inventory, load_policy
+import reset
 
 HERE = Path(__file__).resolve().parent
 LABELS = {'keep': '保留', 'drop': '丢弃', 'unknown': '未核实'}
@@ -111,8 +112,10 @@ def render(data, cmd, fmt):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog='darwin-impermanence',
-        description='模拟主目录重启时的保留范围。无清理、迁移、挂载或激活功能。')
+    if len(sys.argv) > 1 and sys.argv[1] in reset.COMMANDS:
+        return reset.run(sys.argv[1:])
+    parser = argparse.ArgumentParser(epilog='独立写操作入口需先登记。详情见 enroll --help、reset --help、boot --help、rollback --help、recover --help、history --help 和 disarm --help。', prog='darwin-impermanence',
+        description='只读预览主目录重启时的保留范围。')
     parser.add_argument('command', choices=['status', 'audit', 'dry-run', 'diff'])
     parser.add_argument('--policy', default=os.environ.get('DI_POLICY'),
                         help='调用方的 Nix 或 JSON 清单，默认读取 DI_POLICY')
