@@ -4,6 +4,10 @@
 
 **实验性项目，建议先在隔离目录中验收。** 对真实主目录启用前请阅读[使用限制](#真实主目录的限制)。没有任何内置个人规则。
 
+## 选择后端
+
+默认的 `directory` 后端维持原地重置。可写父目录下的独立 APFS 工作树可选 `apfs-swap`，每次准备一个仅含保留项的新版本。纯临时缓存可选限额 `tmpfs`。支持多个具名根目录和等待这些目录就绪的前台服务。参见[双后端配置、登录时序与恢复边界](BACKENDS.md)。
+
 ## 查看结果
 
 需要 Python 3.9+。使用 Nix 清单时需要 nix-instantiate，JSON 清单无此依赖。无需安装 Python 第三方包。在调用方准备一份独立清单，可参考 [示例](examples/policy.nix)。以下命令假设清单位于用户配置目录，从项目根目录运行。
@@ -91,9 +95,9 @@ Flake 导出 `darwinModules.default`。模块复用宿主的 nixpkgs，默认只
 }
 ```
 
-## 在临时目录验证重置
+## 在临时目录验证默认 directory 后端
 
-以下命令在 macOS 上运行，只有新建的测试目录会参与重置。保留目录中的隐藏文件会一并保留。单独保留文件时，仅留下通往它的必要父目录和已声明的同级对象。
+以下命令在 macOS 上运行，只有新建的测试目录会参与重置。在全新的测试目录中将 `--backend apfs-swap` 加到下面的 di 函数即可测试整树交换。保留目录中的隐藏文件会一并保留。单独保留文件时，仅留下通往它的必要父目录和已声明的同级对象。
 
 ```sh
 set -eu
@@ -157,7 +161,7 @@ macOS 不保证 LaunchDaemon 严格先于用户登录。检测到目标用户的
 
 ```sh
 python3 -B -m unittest discover -s tests -v
-alejandra --check flake.nix module.nix examples/policy.nix tests/module.nix tests/boot.nix
+alejandra --check flake.nix module.nix examples/policy.nix tests/module.nix tests/boot.nix tests/backends.nix native/default.nix
 # 若本地配置了 <nixpkgs>，可测试模块开关和生成的软件包。
 nix-instantiate --eval --strict -E '(import ./tests/module.nix { pkgs = import <nixpkgs> {}; }).name'
 ```

@@ -40,6 +40,23 @@
     stateDirectory = "/Users/Shared/test home/state";
     files = ["keep"];
   };
+  dual = {
+    enable = true;
+    mode = "onBoot";
+    roots.data = (builtins.removeAttrs boot ["enable" "mode"]) // {backend = "apfs-swap";};
+    roots.tmp = {
+      backend = "tmpfs";
+      root = "/opt/scratch";
+      user = "example";
+      sizeMiB = 16;
+    };
+    services.demo = {
+      user = "example";
+      requires = ["data" "tmp"];
+      programArguments = ["/usr/bin/true"];
+    };
+  };
+  modify = path: value: valid (evaluate (lib.recursiveUpdate dual (lib.setAttrByPath path value)));
   task = (evaluate boot).launchd.daemons.darwin-impermanence;
   valid = result: builtins.all (item: item.assertion) result.assertions;
   invalidPath = policyFile:
@@ -57,6 +74,14 @@ in
   }));
   assert enabled.launchd.daemons == {};
   assert valid (evaluate boot);
+  assert valid (evaluate dual);
+  assert (evaluate dual).launchd.daemons.darwin-impermanence-root-tmp.serviceConfig.UserName == "root";
+  assert !(modify ["roots" "tmp" "files"] ["bad"]);
+  assert !(modify ["roots" "tmp" "root"] "/Users/example");
+  assert !(modify ["roots" "data" "stateDirectory"] "/opt/Scratch/sub");
+  assert !(modify ["services" "demo" "requires"] ["not-found"]);
+  assert !(modify ["services" "demo" "user"] "other");
+  assert !(modify ["services" "demo" "programArguments"] ["relative"]);
   assert !(valid (evaluate (boot // {user = "root";})));
   assert !(valid (evaluate (boot // {stateDirectory = null;})));
   assert !(valid (evaluate (boot // {stateDirectory = boot.root;})));

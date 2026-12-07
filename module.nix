@@ -1,4 +1,4 @@
-# 默认安装只读预览入口。只有显式选择启动模式才注册目标用户的任务。
+# 保留原来的单目录接口，同时允许按名称配置多个独立根目录与前台服务。
 {
   config,
   lib,
@@ -6,100 +6,239 @@
   ...
 }: let
   cfg = config.programs.darwin-impermanence;
-  inline = cfg.directories != [] || cfg.files != [];
-  absolute =
-    lib.types.addCheck lib.types.str (path:
-      lib.hasPrefix "/" path && path != "/" && !(builtins.hasContext path));
-  # 外部清单只传入路径字符串，私有明细由目标用户在运行时读取。
-  policy =
-    if cfg.policyFile != null
-    then cfg.policyFile
-    else
-      pkgs.writeText "darwin-impermanence.json" (builtins.toJSON {
-        inherit (cfg) directories files;
-      });
-  cli = pkgs.writeShellScriptBin "darwin-impermanence" ''
-    export DI_POLICY=${lib.escapeShellArg (toString policy)}
-    export PATH=${lib.makeBinPath [pkgs.nix]}:/usr/bin:/bin:/usr/sbin:/sbin
-    exec ${pkgs.python3}/bin/python3 -EsB ${./src}/main.py "$@"
-  '';
-  onBoot = cfg.mode == "onBoot";
-  # 登记与启动使用相同的目标和策略。登记当次启动只记录，不做重置。
-  args =
-    [
-      "--root"
-      cfg.root
-      "--state"
-      cfg.stateDirectory
-      "--confirm"
-    ]
-    ++ lib.optional cfg.allowHome "--allow-home" ++ lib.optional cfg.snapshots.enable "--snapshot";
-  ready = cfg.user != null && cfg.root != null && cfg.stateDirectory != null;
-in {
-  options.programs.darwin-impermanence = {
-    enable = lib.mkEnableOption "主目录预览及可恢复重置命令";
-    mode = lib.mkOption {
-      type = lib.types.enum ["preview" "onBoot"];
-      default = "preview";
-      description = "使用 onBoot 时还需手动登记，切换配置不会重置主目录。";
-    };
-    user = lib.mkOption {
-      type = lib.types.nullOr (lib.types.strMatching "[a-zA-Z_][a-zA-Z0-9_.-]*");
+  inherit (lib) mkOption types;
+  absolute = types.addCheck types.str (path:
+    lib.hasPrefix "/" path
+    && path != "/"
+    && !(builtins.hasContext path)
+    && builtins.all (part: !(builtins.elem part ["" "." ".."])) (builtins.tail (lib.splitString "/" path)));
+  account = types.strMatching "[a-zA-Z_][a-zA-Z0-9_.-]*";
+  label = types.strMatching "[a-zA-Z0-9_-]+";
+  optional = type:
+    mkOption {
+      type = types.nullOr type;
       default = null;
-      description = "启动任务使用的非特权本地账户。";
     };
-    root = lib.mkOption {
-      type = lib.types.nullOr absolute;
-      default = null;
-      description = "该账户的主目录或专用测试目录的规范绝对路径。";
+  rootOptions = {
+    backend = mkOption {
+      type = types.enum ["directory" "apfs-swap" "tmpfs"];
+      default = "directory";
+      description = "原地移出、APFS 同卷交换或纯临时内存卷。";
     };
-    stateDirectory = lib.mkOption {
-      type = lib.types.nullOr absolute;
-      default = null;
-      description = "与目标同卷，位于目标之外的独立私有目录，保存事务和移出的数据。";
-    };
-    allowHome = lib.mkEnableOption "允许已手动登记的真实主目录作为启动目标";
-    snapshots.enable = lib.mkEnableOption "重置前要求成功创建并核验 Time Machine 本地快照";
-    policyFile = lib.mkOption {
-      type = lib.types.nullOr absolute;
-      default = null;
-      description = "运行时读取的 Nix 或 JSON 清单绝对路径字符串，与内联规则互斥。";
-    };
-    directories = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
+    user = optional account;
+    root = optional absolute;
+    stateDirectory = optional absolute;
+    sizeMiB = optional (types.ints.between 1 1048576);
+    allowHome = lib.mkEnableOption "允许登记自己的主目录或其子目录";
+    snapshots.enable = lib.mkEnableOption "要求先创建且核验 Time Machine 本地快照";
+    policyFile = optional absolute;
+    directories = mkOption {
+      type = types.listOf types.str;
       default = [];
-      description = "相对主目录递归保留的目录。内联路径会进入 Nix Store。";
     };
-    files = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
+    files = mkOption {
+      type = types.listOf types.str;
       default = [];
-      description = "相对主目录逐个保留的普通文件。内联路径会进入 Nix Store。";
     };
   };
-  config = lib.mkIf cfg.enable {
-    assertions = [
-      {
-        assertion = (cfg.policyFile != null) != inline;
-        message = "请指定 policyFile 或非空的 directories / files，只能选一种方式。";
-      }
-      {
-        assertion = !onBoot || (ready && cfg.user != "root" && cfg.root != cfg.stateDirectory);
-        message = "onBoot 需要非 root 的 user、root 和独立的 stateDirectory。";
-      }
-      {
-        assertion = onBoot || !(cfg.allowHome || cfg.snapshots.enable);
-        message = "allowHome 和 snapshots.enable 仅用于 onBoot 模式。";
-      }
-    ];
-    environment.systemPackages = [cli];
-    # 由系统域调度，进程以目标用户运行。等待 Nix 卷，禁止循环重试。
-    launchd.daemons.darwin-impermanence = lib.mkIf (onBoot && ready) {
-      command = lib.escapeShellArgs (["${cli}/bin/darwin-impermanence" "boot"] ++ args);
+  # 外部清单只传路径字符串，不在求值阶段展开用户数据。
+  policy = r:
+    if r.policyFile != null
+    then r.policyFile
+    else pkgs.writeText "darwin-impermanence.json" (builtins.toJSON {inherit (r) directories files;});
+  engine = pkgs.writeShellScriptBin "darwin-impermanence" ''
+    export PATH=${lib.makeBinPath [pkgs.nix]}:/usr/bin:/bin:/usr/sbin:/sbin
+    ${lib.optionalString (hasPolicy cfg) "export DI_POLICY=${lib.escapeShellArg (toString (policy cfg))}"}
+    exec ${pkgs.python3}/bin/python3 -EsB ${./src}/main.py "$@"
+  '';
+  tmpfs = import ./native {inherit pkgs;};
+  inline = r: r.directories != [] || r.files != [];
+  hasPolicy = r: inline r || r.policyFile != null;
+  isTmp = r: r.backend == "tmpfs";
+  onBoot = cfg.mode == "onBoot";
+  legacy =
+    hasPolicy cfg
+    || cfg.root != null
+    || cfg.user != null
+    || cfg.backend != "directory"
+    || cfg.stateDirectory != null
+    || cfg.allowHome
+    || cfg.snapshots.enable
+    || cfg.sizeMiB != null;
+  roots = cfg.roots // lib.optionalAttrs legacy {default = cfg;};
+  values = builtins.attrValues roots;
+  valid = r:
+    (
+      if isTmp r
+      then
+        onBoot
+        && !hasPolicy r
+        && r.stateDirectory == null
+        && !r.allowHome
+        && !r.snapshots.enable
+        && r.sizeMiB != null
+        && r.root != null
+        && lib.hasPrefix "/opt/" r.root
+      else
+        (inline r != (r.policyFile != null))
+        && r.sizeMiB == null
+        && (
+          if onBoot
+          then r.stateDirectory != null
+          else !r.allowHome && !r.snapshots.enable
+        )
+    )
+    && (!onBoot || (r.user != null && r.user != "root" && r.root != null));
+  # 不允许将某个恢复区或挂载点置于另一个受管范围中。
+  paths = builtins.filter (x: x != null) (lib.concatMap (r: [r.root r.stateDirectory]) values);
+  disjoint = lib.all (p:
+    builtins.length (builtins.filter
+      (q: lib.hasPrefix "${lib.toLower p}/" "${lib.toLower q}/")
+      paths)
+    == 1)
+  paths;
+  serviceOK = s:
+    s.user
+    != "root"
+    && s.requires != []
+    && s.programArguments != []
+    && lib.hasPrefix "/" (builtins.head s.programArguments)
+    && lib.length (lib.unique s.requires) == lib.length s.requires
+    && lib.all (n: roots ? ${n} && roots.${n}.user == s.user) s.requires;
+  usable =
+    values
+    != []
+    && !(cfg.roots ? default)
+    && lib.all (n: label.check n) (builtins.attrNames (roots // cfg.services))
+    && lib.all valid values
+    && disjoint
+    && (onBoot || cfg.services == {})
+    && lib.all serviceOK (builtins.attrValues cfg.services);
+  # 用户进程只执行已登记目录的事务。临时卷使用独立的最小权限挂载程序。
+  args = r: action:
+    if isTmp r
+    then ["${tmpfs}/bin/di-tmpfs" action r.root r.user (toString r.sizeMiB)]
+    else
+      [
+        "${engine}/bin/darwin-impermanence"
+        action
+        "--backend"
+        r.backend
+        "--root"
+        r.root
+        "--state"
+        r.stateDirectory
+        "--policy"
+        (toString (policy r))
+      ]
+      ++ lib.optional r.allowHome "--allow-home"
+      ++ lib.optional r.snapshots.enable "--snapshot"
+      ++ lib.optional (action == "boot") "--confirm";
+  rootJob = name: r:
+    lib.nameValuePair
+    (
+      if name == "default"
+      then "darwin-impermanence"
+      else "darwin-impermanence-root-${name}"
+    ) {
+      command = lib.escapeShellArgs (args r (
+        if isTmp r
+        then "mount"
+        else "boot"
+      ));
       serviceConfig = {
-        UserName = cfg.user;
+        UserName =
+          if isTmp r
+          then "root"
+          else r.user;
         RunAtLoad = true;
         KeepAlive = false;
       };
     };
+  # 生成各目录的管理入口，避免手动拼接登记和启动时的清单参数。
+  management = name: r:
+    pkgs.writeShellScriptBin "di-${name}" ''
+      action="''${1:-}"
+      shift || exit 2
+      case "$action" in
+        status|audit|dry-run|diff)
+          exec ${engine}/bin/darwin-impermanence "$action" --root ${lib.escapeShellArg r.root} --policy ${lib.escapeShellArg (toString (policy r))} "$@" ;;
+        *)
+          exec ${engine}/bin/darwin-impermanence "$action" ${lib.escapeShellArgs (lib.drop 2 (args r "ready"))} "$@" ;;
+      esac
+    '';
+  # 所有依赖均就绪后才执行服务。目录锁随前台进程继承，拒绝在运行期间交换。
+  serviceJob = name: s: let
+    deps = map (n: roots.${n}) s.requires;
+    checks = lib.concatMapStringsSep " && " (r: lib.escapeShellArgs (args r "ready")) deps;
+    guarded =
+      lib.foldr (r: rest: args r "guard" ++ ["--"] ++ rest) s.programArguments
+      (builtins.filter (r: !(isTmp r)) deps);
+    start = pkgs.writeShellScript "di-start-${name}" ''
+      deadline=$((SECONDS + ${toString s.timeoutSeconds}))
+      until { ${checks}; } >/dev/null 2>&1; do
+        if (( SECONDS >= deadline )); then
+          echo 'darwin-impermanence 等待目录就绪超时' >&2
+          exit 75
+        fi
+        /bin/sleep 1
+      done
+      exec ${lib.escapeShellArgs guarded}
+    '';
+  in
+    lib.nameValuePair "darwin-impermanence-service-${name}" {
+      command = toString start;
+      serviceConfig = {
+        UserName = s.user;
+        RunAtLoad = true;
+        KeepAlive = false;
+      };
+    };
+in {
+  options.programs.darwin-impermanence =
+    rootOptions
+    // {
+      enable = lib.mkEnableOption "声明式目录预览及重置";
+      mode = mkOption {
+        type = types.enum ["preview" "onBoot"];
+        default = "preview";
+      };
+      roots = mkOption {
+        type = types.attrsOf (types.submodule {options = rootOptions;});
+        default = {};
+        description = "具名目录。default 保留给原有的单目录配置。";
+      };
+      services = mkOption {
+        type = types.attrsOf (types.submodule {
+          options = {
+            user = mkOption {type = account;};
+            requires = mkOption {type = types.listOf label;};
+            programArguments = mkOption {type = types.listOf types.str;};
+            timeoutSeconds = mkOption {
+              type = types.ints.between 1 3600;
+              default = 120;
+            };
+          };
+        });
+        default = {};
+        description = "等待受管目录就绪后才启动的同用户前台服务。";
+      };
+    };
+  config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = usable;
+        message = "请检查后端、用户、规则、目录重叠和服务依赖。tmpfs 仅支持 /opt 下的专用空目录。";
+      }
+    ];
+    environment.systemPackages =
+      [engine]
+      ++ lib.optionals (onBoot && usable) (
+        lib.optional (lib.any isTmp values) tmpfs
+        ++ lib.mapAttrsToList management (lib.filterAttrs (_: r: !(isTmp r)) roots)
+      );
+    launchd.daemons = lib.mkIf (onBoot && usable) (
+      lib.mapAttrs' rootJob roots // lib.mapAttrs' serviceJob cfg.services
+    );
   };
 }

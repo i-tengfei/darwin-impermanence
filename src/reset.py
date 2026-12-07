@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import pwd
+import signal
 import stat
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from pathlib import Path
 
 from inventory import DATALESS, OPEN, canonical, components, kind_of, load_policy
 
-COMMANDS = ('enroll', 'reset', 'boot', 'recover', 'rollback', 'history', 'disarm')
+COMMANDS = ('enroll', 'reset', 'boot', 'recover', 'rollback', 'history', 'generations', 'disarm', 'ready', 'guard')
 REGISTRY = 'enrollment.json'
 
 
@@ -208,21 +209,70 @@ def transact(root, state, reg, items, boot, snap, home, policy):
         except Exception:
             restore(root, state, reg)
             raise
-        reg.update(pending=None, latest=token, boot=boot)
+        reg.update(pending=None, latest=token, boot=boot, ready=boot)
         write_json(state, REGISTRY, reg)
     return {'result': 'reset', 'moved': len(items), 'generation': token, 'snapshot': snap}
 
 
+def generations(state, reg, swap):
+    """List the reachable rollback chain without trusting any unreferenced directory."""
+    seen, result = set(), []
+    token = reg['latest']
+    while token:
+        require(uuid.UUID(token).hex == token and token not in seen, '历史记录编号错误')
+        seen.add(token)
+        with directory(state, [token]) as vault:
+            log = read_json(vault, 'plan.json')
+            if swap:
+                require(log['root'] == reg['binding'][0] and log['uid'] == os.getuid(),
+                        '历史与登记对象不符')
+            else:
+                require(log['binding'] == reg['binding'], '历史与登记对象不符')
+            result.append(dict(generation=token, boot=log['boot'], snapshot=log['snapshot']))
+            token = log['previous']
+    return {'generations': result, 'pending': reg['pending']}
+
+
+def supervise(program, root, state):
+    # A foreground service can close inherited descriptors. Keep leases in the
+    # supervisor as well as passing them through to the child.
+    child = subprocess.Popen(program, pass_fds=(root, state))
+    def forward(signum, frame):
+        child.send_signal(signum)
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, forward)
+    code = child.wait()
+    raise SystemExit(code if code >= 0 else 128 - code)
+
+
 def operate(args, root, state, home):
+    backend = getattr(args, 'backend', 'directory')
+    swap = backend == 'apfs-swap'
+    if swap:
+        import apfs
     base = os.fstat(root)
     binding = [args.root, os.getuid(), identity(base)]
     cmd = args.command
     if lookup(state, REGISTRY) is None:
         require(cmd == 'enroll' and not os.listdir(state), '请先使用空的私有状态目录执行 enroll')
-        reg = dict(binding=binding, pending=None, latest=None)
+        reg = dict(binding=binding, pending=None, latest=None, backend=backend)
     else:
         reg = read_json(state, REGISTRY)
-        require(reg['binding'] == binding, '登记的目录或用户已变化')
+        require(reg.get('backend', 'directory') == backend, '后端与登记不符')
+        require(reg['binding'] == binding or
+                (swap and reg['pending'] and reg['binding'][:2] == binding[:2]),
+                '登记的目录或用户已变化')
+    if cmd in ('ready', 'guard'):
+        require(reg['armed'] and not reg['pending'] and reg.get('ready') == boot_id(),
+                '本次启动尚未完成重置')
+        require(args.policy and fingerprint(load_policy(args.policy)) == reg['policy']
+                and args.snapshot == reg['snapshot'], '就绪规则与登记不符')
+        if cmd == 'guard':
+            require(args.program and os.path.isabs(args.program[0]), '需要绝对路径命令')
+            supervise(args.program, root, state)
+        return {'result': 'ready', 'boot': reg['ready']}
+    if cmd == 'generations':
+        return generations(state, reg, swap)
     if cmd == 'history':
         return reg
     if cmd == 'disarm':
@@ -231,15 +281,21 @@ def operate(args, root, state, home):
         return {'result': 'disarmed'}
     if reg['pending']:
         require(cmd in ('recover', 'boot'), '上次事务未完成，请先执行 recover')
-        if cmd == 'boot':
+        if cmd == 'boot' or swap:
             check_session(home)
+        if swap:
+            return apfs.recover(args.root, state, reg)
         return restore(root, state, reg)
     if cmd == 'recover':
         return {'result': 'nothing-to-recover'}
     if cmd == 'rollback':
+        if swap:
+            check_session(home)
         require(reg['latest'], '没有可回滚的事务')
         reg.update(pending=reg['latest'], armed=False)
         write_json(state, REGISTRY, reg)
+        if swap:
+            return apfs.recover(args.root, state, reg)
         return restore(root, state, reg)
     boot = boot_id()
     if cmd != 'enroll':
@@ -261,23 +317,30 @@ def operate(args, root, state, home):
                 if candidate.is_relative_to(args.root):
                     rel = str(candidate.relative_to(args.root))
                     require(policy.classify(rel, 'file')[0] == 'keep', '清单自身不在保留范围')
+    if swap:
+        apfs.preflight(args.root, root)
     items = plan(root, policy)
     if cmd == 'enroll':
+        if swap:
+            apfs.tree(root, policy)
+        reg.update(ready=None)
         reg.update(armed=True, boot=boot, policy=digest, snapshot=args.snapshot)
         write_json(state, REGISTRY, reg)
         return {'result': 'enrolled', 'wouldMove': len(items), 'boot': boot}
     if not items:
-        reg.update(boot=boot)
+        reg.update(boot=boot, ready=boot)
         write_json(state, REGISTRY, reg)
         return {'result': 'unchanged', 'boot': boot}
     snap = snapshot(args.root) if args.snapshot else None
+    if swap:
+        return apfs.transact(args.root, root, state, reg, items, boot, snap, home, policy)
     return transact(root, state, reg, items, boot, snap, home, policy)
 
 
 def execute(args):
     require(sys.platform == 'darwin' and os.geteuid() == os.getuid() != 0,
             '重置仅允许 macOS 普通用户执行')
-    require(args.command == 'history' or args.confirm, '写操作需要 --confirm')
+    require(args.command in ('history', 'generations', 'ready', 'guard') or args.confirm, '写操作需要 --confirm')
     root, state = Path(args.root), Path(args.state)
     for p in (root, state):
         require(p.is_absolute() and p.resolve() == p and '..' not in p.parts,
@@ -285,11 +348,11 @@ def execute(args):
     require(not root.is_relative_to(state) and not state.is_relative_to(root),
             '状态目录与目标目录必须独立')
     account = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
-    home = root.samefile(account)
+    home = root.samefile(account) or root.is_relative_to(account)
     require(not home or args.allow_home, '真实主目录需要 --allow-home')
     require(home or (len(root.parts) >= 4 and str(root).startswith(
-        ('/private/tmp/', '/private/var/folders/', '/Users/Shared/'))),
-        '仅支持自己的主目录或独立测试目录')
+        ('/private/tmp/', '/private/var/folders/', '/Users/Shared/', '/opt/'))),
+        '仅支持自己的主目录、自有子目录或指定区域下的专用目录')
     require(not account.is_relative_to(root) or home, '拒绝主目录的祖先')
     require(not (home and state.is_relative_to(account)), '状态目录不能放在主目录内')
     require(not home or canonical(str(state)).startswith('/users/shared/'),
@@ -309,8 +372,10 @@ def execute(args):
             require(not any(os.path.samestat(p.stat(), disallowed) for p in [path, *path.parents]),
                     '状态目录与目标目录不能重叠')
         # Serialize even across two independently enrolled state paths.
-        fcntl.flock(rfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.flock(sfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock = fcntl.LOCK_SH if args.command in ('guard', 'ready', 'history', 'generations') else fcntl.LOCK_EX
+        fcntl.flock(rfd, lock | fcntl.LOCK_NB)
+        fcntl.flock(sfd, lock | fcntl.LOCK_NB)
+        require(os.path.samestat(root.stat(), rs), '目标在取得锁之前发生变化')
         return operate(args, rfd, sfd, home)
 
 
@@ -319,11 +384,17 @@ def run(argv):
     parser.add_argument('command', choices=COMMANDS)
     parser.add_argument('--root', required=True, help='规范绝对路径')
     parser.add_argument('--state', required=True, help='同卷的独立私有目录')
+    parser.add_argument('--backend', choices=('directory', 'apfs-swap'), default='directory')
     parser.add_argument('--policy', default=os.environ.get('DI_POLICY'))
     parser.add_argument('--confirm', action='store_true')
     parser.add_argument('--allow-home', action='store_true', help='允许已登记的当前账号主目录')
     parser.add_argument('--snapshot', action='store_true', help='要求可核验的新 Time Machine 快照')
+    program = []
+    if argv[0] == 'guard' and '--' in argv:
+        index = argv.index('--')
+        program, argv = argv[index+1:], argv[:index]
     args = parser.parse_args(argv)
+    args.program = program
     try:
         result = execute(args)
         print(json.dumps(result, ensure_ascii=True))

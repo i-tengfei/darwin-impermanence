@@ -114,7 +114,7 @@ def render(data, cmd, fmt):
 def main():
     if len(sys.argv) > 1 and sys.argv[1] in reset.COMMANDS:
         return reset.run(sys.argv[1:])
-    parser = argparse.ArgumentParser(epilog='独立写操作入口需先登记。详情见 enroll --help、reset --help、boot --help、rollback --help、recover --help、history --help 和 disarm --help。', prog='darwin-impermanence',
+    parser = argparse.ArgumentParser(epilog='独立写操作入口需先登记。详情见 enroll --help、reset --help、boot --help、rollback --help、recover --help、history、generations、ready、guard 和 disarm --help。', prog='darwin-impermanence',
         description='只读预览主目录重启时的保留范围。')
     parser.add_argument('command', choices=['status', 'audit', 'dry-run', 'diff'])
     parser.add_argument('--policy', default=os.environ.get('DI_POLICY'),
