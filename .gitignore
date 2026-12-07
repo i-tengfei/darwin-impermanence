@@ -1,0 +1,9 @@
+# 主目录清单可能含有敏感文件名，仅留在本机。
+/reports/
+__pycache__/
+*.pyc
+.DS_Store
+/result
+# 避免误提交本地清单，通用示例放在 examples 下。
+/policy.nix
+/policy.local.json

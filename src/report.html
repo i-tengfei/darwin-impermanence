@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>重启后会留下什么 · darwin-impermanence</title>
+<style>
+*{box-sizing:border-box}body{background:#f7f7f2;color:#1e2c2c;margin:0;font:15px/1.6 system-ui,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1120px,93%);margin:auto;padding:36px 0 80px}header,.between,nav{display:flex;gap:12px;justify-content:space-between;align-items:center;flex-wrap:wrap}
+header{font:600 13px ui-monospace,monospace;letter-spacing:.03em}header b{background:#dbefe4;padding:5px 12px;color:#115b48;border-radius:5px}
+h1{font-size:clamp(26px,4vw,42px);letter-spacing:-.04em;margin:28px 0 0}
+p{margin:.45em 0}small,.muted,footer{color:#536768;font-size:13px}code,.path{font:14px/1.6 ui-monospace,monospace;overflow-wrap:anywhere}
+.summary{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:24px 0 12px}
+article{border-top:4px solid;padding:15px 19px;background:white;border-radius:3px}
+.keep{color:#10614e}.drop{color:#a14321}.unknown{color:#675982}
+strong{font-size:clamp(21px,3vw,32px);display:block;letter-spacing:-.03em}
+details{margin-top:10px;border-bottom:1px solid #d9dfd8;padding:6px 0 12px}summary{cursor:pointer;font-weight:600}ul{padding-left:22px;overflow-wrap:anywhere}
+nav{margin:25px 0 10px}#filters{display:flex;flex-wrap:wrap;gap:4px}button,input{font:inherit;color:inherit;border-radius:6px;padding:7px 12px}
+button{background:transparent;cursor:pointer;border:1px solid transparent}button:hover{background:#ecede6}button[aria-pressed=true]{background:#203737;color:white}
+input{background:white;min-width:220px;border:1px solid #c6cec8}#count{margin:10px 0}
+.row{display:grid;grid-template-columns:78px minmax(0,1fr) 122px 122px;gap:10px;align-items:center;padding:13px 10px;border-bottom:1px solid #e0e3de;background:#fff}
+.row>div:nth-last-child(-n+2){text-align:right}.row.label{background:#e9eee8;color:#435757;font-size:13px;position:sticky;top:0}
+.row small{display:block;overflow-wrap:anywhere}.row b{font-size:14px}footer{margin-top:20px}
+@media(max-width:660px){main{padding-top:20px}.summary{gap:8px}article{padding:10px}.row{grid-template-columns:52px minmax(0,1fr) 89px;gap:5px;padding:11px 5px;font-size:13px}.row>div:last-child{display:none}.row>div:nth-last-child(2):after{content:attr(data-allocated);display:block;color:#536768;font-size:11px}.path{font-size:12px}button{padding:6px 8px}input{width:100%}strong{font-size:19px}}
+</style>
+<main>
+<header><span>darwin-impermanence</span><b>只读模拟 · 未清理任何数据</b></header>
+<h1>重启后会留下什么？</h1>
+<p class="muted" id="meta"></p>
+<section class="summary" id="totals"></section>
+<p class="muted">按普通文件的路径累计。稀疏磁盘的逻辑大小可能超过整块硬盘，共享块和硬链接可能重复计算。两列都不能预测可释放空间。</p>
+<details><summary id="rules"></summary><ul id="ruleList"></ul></details>
+<details><summary id="issues"></summary><ul id="issueList"></ul></details>
+<nav><div id="filters"></div><input type="search" id="query" placeholder="查找路径或关注项" aria-label="查找路径或关注项"></nav>
+<div class="muted" id="count" aria-live="polite"></div>
+<div class="row label"><div>模拟结果</div><div>路径与原因</div><div data-allocated="分配量">逻辑大小</div><div>分配量</div></div>
+<div id="rows"></div><button id="more" hidden>继续显示</button>
+<footer>同一行汇总其子树，未跟随软链接。部分系统与应用文件可能在登录时重新生成。关注项按路径和体量提示，不改变声明。此快照仅在本地展示。</footer>
+</main>
+<script>
+const d=/*INVENTORY*/;
+const $=id=>document.getElementById(id);
+function add(parent,tag,str,cls){
+ const el=document.createElement(tag);el.textContent=str||'';if(cls)el.className=cls;parent.append(el);return el;
+}
+function bytes(n){let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(i?2:0)+' '+['B','KiB','MiB','GiB','TiB'][i]}
+const names={keep:'保留',drop:'丢弃',unknown:'未核实'};
+$('meta').textContent=d.root+'   ·   '+d.timestamp+'   ·   检查了 '+d.visited.toLocaleString()+' 个目录项';
+for(const key of ['keep','drop']){
+ const a=add($('totals'),'article','',key);
+ add(a,'b',key==='keep'?'按声明保留':'未声明，模拟丢弃');
+ add(a,'strong',bytes(d.allocated[key]));
+ add(a,'small','分配量 · 逻辑大小 '+bytes(d.totals[key]));
+}
+const dirs=d.policy.directories||[],files=d.policy.files||[];
+$('rules').textContent='查看保留清单 · '+dirs.length+' 个目录，'+files.length+' 个文件';
+$('rules').parentElement.addEventListener('toggle',()=>{
+ if(!$('rules').parentElement.open || $('ruleList').childElementCount)return;
+ const unseen=new Set(d.unseen);
+ for(const [label,paths] of [['整棵目录',dirs],['单个文件',files]])
+  for(const name of paths)add($('ruleList'),'li',label+'   '+name+(unseen.has(name)?'  · 未观察到':''));
+});
+const missed=Object.values(d.issues).reduce((a,b)=>a+b,0);
+$('issues').textContent='扫描边界 · '+missed+' 处未核实，'+d.unseen.length+' 条声明未观察到';
+for(const [p,reason] of d.samples) add($('issueList'),'li',reason+'   '+p);
+if(missed>d.samples.length)add($('issueList'),'li','仅展示前 '+d.samples.length+' 处');
+const groups=[['优先复核',r=>r.review],['保留',r=>r.action==='keep'],['丢弃',r=>r.action==='drop'],['未核实',r=>r.skipped],['全部',()=>true]];
+const rows=[...d.rows].sort((a,b)=>b.allocated-a.allocated||b.bytes-a.bytes);
+if(d.previousPolicy)groups.push(['本次变化',r=>r.action!==r.previous]);
+let active=d.previousPolicy?groups.length-1:(rows.some(r=>r.review)?0:4);
+let matches=[],offset=0;
+function more(){
+ const list=matches.slice(offset,offset+200);
+ offset+=list.length;
+ $('more').hidden=offset>=matches.length;
+ $('more').textContent='再显示 '+Math.min(200,matches.length-offset)+' 条 · 剩余 '+(matches.length-offset)+' 条';
+ $('count').textContent='显示 '+offset+' / '+matches.length+' 条汇总路径 · 按分配量降序 · 部分未核实的行只统计可见内容';
+ appendRows(list);
+}
+$('more').onclick=more;
+function draw(){
+ const q=$('query').value.trim().normalize().toLowerCase();
+ const list=rows.filter(r=>groups[active][1](r)&&(r.path+' '+r.review+' '+r.reason).normalize().toLowerCase().includes(q));
+ Array.from($('filters').children).forEach((b,i)=>b.setAttribute('aria-pressed',String(active===i)));
+ matches=list;offset=0;$('rows').replaceChildren();more();
+}
+function appendRows(list){
+ const frag=document.createDocumentFragment();
+ for(const r of list){
+  const line=add(frag,'div','','row');
+  add(line,'b',names[r.action],r.action);
+  const cell=add(line,'div');add(cell,'div',r.path,'path');
+  const hints=[d.previousPolicy&&r.action!==r.previous?'原为'+names[r.previous]:'',r.review,r.action==='keep'?'声明 '+r.reason:r.reason,r.kind==='link'?'只看链接本身':'',r.skipped?'未核实 '+r.skipped+' 处':'',r.hardlinks?'含硬链接':''];
+  add(cell,'small',hints.filter(Boolean).join(' · '));
+  const alloc=r.action==='unknown'?'—':bytes(r.allocated);
+  add(line,'div',r.action==='unknown'?'—':bytes(r.bytes)).dataset.allocated=alloc;
+  add(line,'div',alloc);
+ }
+ if(!list.length)add(frag,'p','没有符合筛选条件的路径。');
+ $('rows').append(frag);
+}
+groups.forEach(([name,fn],i)=>{const b=add($('filters'),'button',name+' '+rows.filter(fn).length);b.onclick=()=>{active=i;draw()}});
+$('query').oninput=draw;draw();
+</script>
+</html>

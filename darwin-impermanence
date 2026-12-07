@@ -1,0 +1,3 @@
+#!/bin/sh
+# 避免向项目写入 Python 字节码缓存。
+exec python3 -B "$(dirname "$0")/src/main.py" "$@"
