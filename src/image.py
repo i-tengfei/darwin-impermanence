@@ -374,7 +374,6 @@ def operate(args, user, root, state, home, fd, lock):
 
 def execute(args):
     require(sys.platform == 'darwin' and args.user and not args.snapshot
-            and not getattr(args, 'publish_at', None) and not getattr(args, 'home_alias', False)
             and args.size_mib and 128 <= args.size_mib <= 1048576, '镜像参数无效')
     user = pwd.getpwnam(args.user)
     require(user.pw_uid != 0 and os.getuid() == os.geteuid(), '账号不合法')

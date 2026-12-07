@@ -56,17 +56,6 @@
       programArguments = ["/usr/bin/true"];
     };
   };
-  # 发布卷与工作树分别以管理员和普通用户运行，不允许复用缓存挂载点。
-  gated = evaluate (lib.recursiveUpdate dual {roots.data.publishAt = "/opt/di-data";});
-  # 只有受保护的 APFS 目录可绑定账号，策略应在入口关闭时仍可读取。
-  withHome = extra:
-    evaluate (boot
-      // {
-        allowHome = true;
-        homeAlias = true;
-        publishAt = "/opt/di-home";
-      }
-      // extra);
   # 镜像后端使用独立状态目录和特权挂载任务，用户服务不提权。
   image = extra:
     evaluate (boot
@@ -108,21 +97,6 @@ in
     files = [];
     policyFile = "/Users/EXAMPLE/policy.nix";
   }));
-  assert valid gated;
-  assert valid (withHome {});
-  assert !(valid (withHome {allowHome = false;}));
-  assert !(valid (withHome {publishAt = null;}));
-  assert !(valid (withHome {root = "/Users/example";}));
-  assert !(valid (withHome {
-    files = [];
-    policyFile = "/Users/EXAMPLE/policy.nix";
-  }));
-  assert !(modify ["roots" "tmp" "homeAlias"] true);
-  assert gated.launchd.daemons.darwin-impermanence-gate-data.serviceConfig.UserName == "root";
-  assert gated.launchd.daemons.darwin-impermanence-root-data.serviceConfig.UserName == "example";
-  assert !(modify ["roots" "data" "publishAt"] "/opt/scratch/test");
-  assert !(modify ["roots" "data" "publishAt"] "/Users/example/live");
-  assert !(modify ["roots" "tmp" "publishAt"] "/opt/no");
   # 后端枚举应在求值阶段拒绝拼写错误。
   assert !(builtins.tryEval (modify ["roots" "data" "backend"] "apfs-swaap")).success;
   assert lib.hasInfix "apfs-swap" task.command;

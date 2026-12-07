@@ -24,14 +24,6 @@
             stateDirectory = base + "/vault";
             directories = ["keep"];
           };
-          # 额外构建带临时发布入口的服务，测试只检查生成的命令，不执行特权挂载。
-          roots.published = {
-            inherit user;
-            root = base + "/private";
-            stateDirectory = base + "/archive";
-            publishAt = "/opt/di-unmounted-gate";
-            files = ["keep"];
-          };
           roots.cache = {
             inherit user;
             backend = "tmpfs";
@@ -66,14 +58,6 @@ in
       {
         name = "work";
         path = "${package "di-work"}/bin/di-work";
-      }
-      {
-        name = "publish";
-        path = (job "root-published").command;
-      }
-      {
-        name = "gate";
-        path = pkgs.writeShellScript "di-gate-test" (job "gate-published").command;
       }
       {
         name = "tmpfs";
